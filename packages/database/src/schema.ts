@@ -56,6 +56,7 @@ export const configs = pgTable('configs', {
   port: integer('port').default(8080).notNull(),
   mode: varchar('mode', { length: 16 }).default('monitor').notNull(),
   customRules: text('custom_rules'),
+  customRulesError: text('custom_rules_error'),
   alertWebhookUrl: text('alert_webhook_url'),
   settings: jsonb('settings').$type<Record<string, unknown>>().default({}).notNull(),
   ...timestamps,
@@ -179,6 +180,52 @@ export const identities = pgTable('identities', {
   providerExternalIdUnique: uniqueIndex('identities_provider_external_id_unique').on(table.providerId, table.externalId),
 }));
 
+// A credential belonging to one identity, as its own row instead of a status string folded into
+// identities.permissions - e.g. one AWS IAM access key. Lets the same identity (a service account)
+// hold several credentials with their own age/status, which permissions[] couldn't represent.
+export const identityCredentials = pgTable('identity_credentials', {
+  id: uuid('id').defaultRandom().primaryKey(),
+  tenantId: uuid('tenant_id').references(() => tenants.id, { onDelete: 'cascade' }).notNull(),
+  identityId: uuid('identity_id').references(() => identities.id, { onDelete: 'cascade' }).notNull(),
+  kind: varchar('kind', { length: 24 }).notNull(),
+  externalId: varchar('external_id', { length: 255 }).notNull(),
+  status: varchar('status', { length: 24 }).notNull(),
+  createdExternallyAt: timestamp('created_externally_at', { withTimezone: true }),
+  ...timestamps,
+}, (table) => ({
+  identityExternalIdUnique: uniqueIndex('identity_credentials_identity_external_id_unique').on(table.identityId, table.externalId),
+}));
+
+// One row per tenant, tracking whatever plan/status the payment provider (AbacatePay by default -
+// see packages/payments) reports for it. `provider`/`providerSubscriptionId` keep this swappable
+// to a different provider later without a schema change.
+export const subscriptions = pgTable('subscriptions', {
+  id: uuid('id').defaultRandom().primaryKey(),
+  tenantId: uuid('tenant_id').references(() => tenants.id, { onDelete: 'cascade' }).notNull().unique(),
+  plan: varchar('plan', { length: 32 }).notNull(),
+  status: varchar('status', { length: 16 }).default('none').notNull(),
+  provider: varchar('provider', { length: 32 }).default('abacatepay').notNull(),
+  providerCustomerId: varchar('provider_customer_id', { length: 160 }),
+  providerSubscriptionId: varchar('provider_subscription_id', { length: 160 }),
+  currentPeriodEnd: timestamp('current_period_end', { withTimezone: true }),
+  ...timestamps,
+});
+
+export const payments = pgTable('payments', {
+  id: uuid('id').defaultRandom().primaryKey(),
+  tenantId: uuid('tenant_id').references(() => tenants.id, { onDelete: 'cascade' }).notNull(),
+  provider: varchar('provider', { length: 32 }).notNull(),
+  providerChargeId: varchar('provider_charge_id', { length: 160 }).notNull(),
+  amountCents: integer('amount_cents').notNull(),
+  currency: varchar('currency', { length: 8 }).default('BRL').notNull(),
+  status: varchar('status', { length: 24 }).notNull(),
+  method: varchar('method', { length: 16 }),
+  paidAt: timestamp('paid_at', { withTimezone: true }),
+  ...timestamps,
+}, (table) => ({
+  providerChargeUnique: uniqueIndex('payments_provider_charge_unique').on(table.provider, table.providerChargeId),
+}));
+
 export const tenantInvitations = pgTable('tenant_invitations', {
   id: uuid('id').defaultRandom().primaryKey(),
   tenantId: uuid('tenant_id').references(() => tenants.id, { onDelete: 'cascade' }).notNull(),
@@ -215,7 +262,7 @@ export const domains = pgTable('domains', {
   ...timestamps,
 });
 
-export const tenantRelations = relations(tenants, ({ many }) => ({
+export const tenantRelations = relations(tenants, ({ many, one }) => ({
   userTenants: many(userTenants),
   configs: many(configs),
   logs: many(logs),
@@ -226,9 +273,20 @@ export const tenantRelations = relations(tenants, ({ many }) => ({
   cloudAccounts: many(cloudAccounts),
   identityProviders: many(identityProviders),
   identities: many(identities),
+  identityCredentials: many(identityCredentials),
   tenantInvitations: many(tenantInvitations),
   auditLogs: many(auditLogs),
   domains: many(domains),
+  subscription: one(subscriptions, { fields: [tenants.id], references: [subscriptions.tenantId] }),
+  payments: many(payments),
+}));
+
+export const subscriptionRelations = relations(subscriptions, ({ one }) => ({
+  tenant: one(tenants, { fields: [subscriptions.tenantId], references: [tenants.id] }),
+}));
+
+export const paymentRelations = relations(payments, ({ one }) => ({
+  tenant: one(tenants, { fields: [payments.tenantId], references: [tenants.id] }),
 }));
 
 export const domainRelations = relations(domains, ({ one }) => ({
@@ -257,9 +315,15 @@ export const identityProviderRelations = relations(identityProviders, ({ one, ma
   identities: many(identities),
 }));
 
-export const identityRelations = relations(identities, ({ one }) => ({
+export const identityRelations = relations(identities, ({ one, many }) => ({
   tenant: one(tenants, { fields: [identities.tenantId], references: [tenants.id] }),
   provider: one(identityProviders, { fields: [identities.providerId], references: [identityProviders.id] }),
+  credentials: many(identityCredentials),
+}));
+
+export const identityCredentialRelations = relations(identityCredentials, ({ one }) => ({
+  tenant: one(tenants, { fields: [identityCredentials.tenantId], references: [tenants.id] }),
+  identity: one(identities, { fields: [identityCredentials.identityId], references: [identities.id] }),
 }));
 
 export const tenantInvitationRelations = relations(tenantInvitations, ({ one }) => ({
