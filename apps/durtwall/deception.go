@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -18,7 +19,19 @@ import (
 	"github.com/moby/moby/client"
 )
 
-const honeytokenValue = "eyJhbGciOiJub25lIn0.durtone-honeytoken.invalid"
+// honeytokenHeader is the fixed "header" segment of the fake JWT-shaped bait token
+// (base64url of {"alg":"none"}) - kept constant across tenants so the token still looks like a
+// real (if unsigned) JWT to whatever's scraping it.
+const honeytokenHeader = "eyJhbGciOiJub25lIn0"
+
+// honeytokenValueFor builds a per-tenant bait token: the middle "payload" segment is base64url of
+// {"tid":"<tenantID>"}, so a callback (apps/api's POST /api/v1/honeytokens/callback) can decode
+// which tenant's decoy fired and alert the right webhook - a single hardcoded token value could
+// never be traced back to a tenant at all.
+func honeytokenValueFor(tenantID string) string {
+	payload := base64.RawURLEncoding.EncodeToString([]byte(fmt.Sprintf(`{"tid":%q}`, tenantID)))
+	return honeytokenHeader + "." + payload + ".invalid"
+}
 
 func isScanner(request *http.Request) bool {
 	value := strings.ToLower(request.URL.Path)
@@ -158,7 +171,7 @@ func waitForHoneypot(ctx context.Context, target string) error {
 	}
 }
 
-func injectHoneytoken(body []byte, contentType string) ([]byte, bool) {
+func injectHoneytoken(body []byte, contentType, tenantID string) ([]byte, bool) {
 	if !strings.Contains(strings.ToLower(contentType), "application/json") {
 		return body, false
 	}
@@ -166,7 +179,7 @@ func injectHoneytoken(body []byte, contentType string) ([]byte, bool) {
 	if err := json.Unmarshal(body, &document); err != nil {
 		return body, false
 	}
-	token, _ := json.Marshal(honeytokenValue)
+	token, _ := json.Marshal(honeytokenValueFor(tenantID))
 	document["durtone_honeytoken"] = token
 	result, err := json.Marshal(document)
 	if err != nil {

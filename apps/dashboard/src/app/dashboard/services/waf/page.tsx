@@ -7,8 +7,8 @@ import { useEditableResource } from "@/hooks/use-editable-resource";
 import { useDashboardShell } from "@/components/dashboard-shell-context";
 import { CollapsibleForm, EmptyState, HelpCallout, SectionHeading, ServiceBackLink } from "@/components/dashboard-ui";
 
-type Config = { upstream: string; mode: "block" | "monitor"; alertWebhookUrl?: string };
-type Tab = "config" | "domains";
+type Config = { upstream: string; mode: "block" | "monitor"; alertWebhookUrl?: string; customRules?: string; customRulesError?: string | null };
+type Tab = "config" | "domains" | "rules";
 
 const EDGE_HOSTNAME = process.env.NEXT_PUBLIC_EDGE_HOSTNAME ?? "edge.durtone.io";
 
@@ -68,6 +68,43 @@ function WafConfigTab() {
         </div>
       </form>
     </CollapsibleForm>
+  </>;
+}
+
+function RulesTab() {
+  const resource = useEditableResource<Config>({
+    fetcher: () => apiGet<Config>("/api/v1/config"),
+    saver: (value) => apiPut<Config>("/api/v1/config", value),
+  });
+  const { value: config, dirty, status, error, update, discard, save } = resource;
+
+  if (!config || status === "loading") return <div className="loader-line" />;
+
+  function submit(event: FormEvent) {
+    event.preventDefault();
+    void save();
+  }
+
+  return <>
+    <HelpCallout title="Regras próprias em SecLang">
+      Além do OWASP Core Rule Set que já protege todo mundo, você pode escrever suas próprias regras (sintaxe SecLang, compatível com ModSecurity) — elas se somam à proteção padrão, nunca a substituem. Exemplo: <code>{'SecRule REQUEST_URI "@streq /admin-interno" "id:900001,phase:1,deny,status:403"'}</code>
+    </HelpCallout>
+    <form className="panel settings-panel" onSubmit={submit}>
+      <label>Regras customizadas <span className="optional">opcional</span>
+        <textarea className="code-textarea" rows={12} spellCheck={false} value={config.customRules ?? ""} onChange={(event) => update({ customRules: event.target.value })} placeholder={'SecRule REQUEST_URI "@streq /admin-interno" "id:900001,phase:1,deny,status:403"'} />
+      </label>
+      {config.customRulesError ? (
+        <div className="notice error"><AlertTriangle size={16} />Suas regras não compilaram no DurtWall: {config.customRulesError} — a proteção padrão continua ativa, só essa regra extra não foi aplicada.</div>
+      ) : !dirty && !error && config.customRules ? (
+        <div className="notice info">Salvo. Assim que houver um domínio ativo, o DurtWall confirma se compilou em até ~15s.</div>
+      ) : null}
+      {error && <div className="notice error"><AlertTriangle size={16} />{error}</div>}
+      <div className="form-actions">
+        <span className="muted">{dirty ? "Alterações não salvas." : "Aplicado ao fleet do DurtWall na próxima sincronização (~15s)."}</span>
+        {dirty && <button className="text-button" type="button" onClick={discard}>Descartar</button>}
+        <button className="primary-button" type="submit" disabled={status === "saving"}><Save size={16} /> {status === "saving" ? "Salvando..." : "Salvar regras"}</button>
+      </div>
+    </form>
   </>;
 }
 
@@ -151,8 +188,9 @@ export default function WafServicePage() {
     <SectionHeading kicker="DURTWALL" title="WAF & Domínios" description="Configuração do proxy gerenciado e os domínios que ele protege." />
     <div className="segmented" style={{ marginBottom: 24 }}>
       <button type="button" className={tab === "config" ? "selected" : ""} onClick={() => setTab("config")}>Configuração</button>
+      <button type="button" className={tab === "rules" ? "selected" : ""} onClick={() => setTab("rules")}>Regras</button>
       <button type="button" className={tab === "domains" ? "selected" : ""} onClick={() => setTab("domains")}>Domínios</button>
     </div>
-    {tab === "config" ? <WafConfigTab /> : <DomainsTab />}
+    {tab === "config" ? <WafConfigTab /> : tab === "rules" ? <RulesTab /> : <DomainsTab />}
   </div>;
 }

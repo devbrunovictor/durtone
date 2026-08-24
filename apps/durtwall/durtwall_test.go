@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/base64"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -27,6 +28,7 @@ func seedRoute(t *testing.T, server *proxyServer, hostname, tenantID, upstreamUR
 			stealth:     stealth,
 			honeytokens: honeytokens,
 			proxy:       httputil.NewSingleHostReverseProxy(parsed),
+			waf:         server.waf,
 		},
 	}
 	server.routes.Store(&table)
@@ -76,8 +78,8 @@ func TestMultiTenantHostRouting(t *testing.T) {
 	parsedA, _ := url.Parse(upstreamA.URL)
 	parsedB, _ := url.Parse(upstreamB.URL)
 	server.routes.Store(&routingTable{
-		"a.test": {tenantID: "tenant-a", mode: "monitor", upstream: upstreamA.URL, proxy: httputil.NewSingleHostReverseProxy(parsedA)},
-		"b.test": {tenantID: "tenant-b", mode: "monitor", upstream: upstreamB.URL, proxy: httputil.NewSingleHostReverseProxy(parsedB)},
+		"a.test": {tenantID: "tenant-a", mode: "monitor", upstream: upstreamA.URL, proxy: httputil.NewSingleHostReverseProxy(parsedA), waf: server.waf},
+		"b.test": {tenantID: "tenant-b", mode: "monitor", upstream: upstreamB.URL, proxy: httputil.NewSingleHostReverseProxy(parsedB), waf: server.waf},
 	})
 
 	responseA := httptest.NewRecorder()
@@ -139,12 +141,34 @@ func TestScannerDetection(t *testing.T) {
 }
 
 func TestHoneytokenInjection(t *testing.T) {
-	body, injected := injectHoneytoken([]byte(`{"ok":true}`), "application/json")
+	body, injected := injectHoneytoken([]byte(`{"ok":true}`), "application/json", "tenant-1")
 	if !injected || !strings.Contains(string(body), "durtone_honeytoken") {
 		t.Fatalf("expected honeytoken in response: %s", body)
 	}
-	if _, injected := injectHoneytoken([]byte(`plain`), "text/plain"); injected {
+	if _, injected := injectHoneytoken([]byte(`plain`), "text/plain", "tenant-1"); injected {
 		t.Fatal("did not expect injection for non-JSON response")
+	}
+}
+
+func TestHoneytokenEncodesTenantForCallbackTracing(t *testing.T) {
+	body, injected := injectHoneytoken([]byte(`{"ok":true}`), "application/json", "tenant-42")
+	if !injected {
+		t.Fatalf("expected injection: %s", body)
+	}
+	token := honeytokenValueFor("tenant-42")
+	if !strings.Contains(string(body), token) {
+		t.Fatalf("expected the injected token to match honeytokenValueFor's output, got %s", body)
+	}
+	parts := strings.Split(token, ".")
+	if len(parts) != 3 {
+		t.Fatalf("expected a 3-segment JWT-shaped token, got %q", token)
+	}
+	decoded, err := base64.RawURLEncoding.DecodeString(parts[1])
+	if err != nil {
+		t.Fatalf("payload segment should be valid base64url: %v", err)
+	}
+	if !strings.Contains(string(decoded), `"tid":"tenant-42"`) {
+		t.Fatalf("expected the payload to encode the tenant id, got %s", decoded)
 	}
 }
 

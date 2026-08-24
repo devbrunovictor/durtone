@@ -85,6 +85,9 @@ type tenantRoute struct {
 	honeytokens     bool
 	proxy           *httputil.ReverseProxy
 	knownEndpoints  []knownEndpoint
+	// waf is this tenant's compiled engine: the shared base engine for tenants with no custom
+	// rules, or a per-tenant one (see wafCache) stacking their SecLang rules on top of it.
+	waf *wafEngine
 }
 
 type routingTable map[string]*tenantRoute
@@ -94,6 +97,7 @@ type proxyServer struct {
 	routes       atomic.Pointer[routingTable]
 	limiter      *tokenBucketLimiter
 	waf          *wafEngine
+	wafCache     *wafCache
 	logger       *requestLogger
 	honeypot     honeypotStrategy
 	honeypotMode string
@@ -131,7 +135,7 @@ func newServer(config Config) (*proxyServer, error) {
 		honeypot = docker
 		honeypotMode = "docker"
 	}
-	server := &proxyServer{config: config, limiter: newTokenBucketLimiter(config.RateLimit, config.RateBurst), waf: waf, logger: logger, honeypot: honeypot, honeypotMode: honeypotMode}
+	server := &proxyServer{config: config, limiter: newTokenBucketLimiter(config.RateLimit, config.RateBurst), waf: waf, wafCache: newWAFCache(), logger: logger, honeypot: honeypot, honeypotMode: honeypotMode}
 	empty := routingTable{}
 	server.routes.Store(&empty)
 	server.startRoutingPoll()
@@ -179,7 +183,7 @@ func (server *proxyServer) ServeHTTP(writer http.ResponseWriter, request *http.R
 		server.logger.request(route.tenantID, request, status, elapsedMilliseconds(started), true, "honeypot")
 		return
 	}
-	interruption, err := server.waf.inspect(request)
+	interruption, err := route.waf.inspect(request)
 	if err != nil {
 		server.logger.request(route.tenantID, request, http.StatusInternalServerError, elapsedMilliseconds(started), true, "waf_error")
 		writeJSONError(writer, http.StatusInternalServerError, "WAF inspection failed")
@@ -202,7 +206,7 @@ func (server *proxyServer) ServeHTTP(writer http.ResponseWriter, request *http.R
 	if route.honeytokens {
 		buffer := newBufferedResponseWriter()
 		route.proxy.ServeHTTP(buffer, request)
-		body, injected := injectHoneytoken(buffer.body, buffer.header.Get("Content-Type"))
+		body, injected := injectHoneytoken(buffer.body, buffer.header.Get("Content-Type"), route.tenantID)
 		if injected {
 			buffer.body = body
 			buffer.header.Set("Content-Length", strconv.Itoa(len(body)))

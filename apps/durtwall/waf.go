@@ -26,7 +26,10 @@ func (filesystem normalizedFS) Open(name string) (fs.File, error) {
 	return filesystem.FS.Open(strings.ReplaceAll(name, "\\", "/"))
 }
 
-func newWAF(config Config) (*wafEngine, error) {
+// baseDirectives builds the SecLang directive set every tenant gets: the two hand-written
+// detections, the full OWASP CRS, and the process-level rules.conf file (if configured). Tenant
+// custom rules (see newTenantWAF) are always appended on top of this, never in place of it.
+func baseDirectives(config Config) (string, error) {
 	directives := `SecRuleEngine On
 SecRequestBodyAccess On
 Include @crs-setup.conf.example
@@ -34,7 +37,7 @@ SecRule ARGS "@rx (?i)(union[[:space:]]+select|select[[:space:]]+.*from|or[[:spa
 SecRule REQUEST_URI "@rx (?i)(\.\./|/etc/passwd|/\.git/)" "id:100002,phase:1,deny,status:403,msg:'DurtWall path traversal detection'"`
 	rules, err := fs.Glob(coreruleset.FS, "@owasp_crs/*.conf")
 	if err != nil {
-		return nil, fmt.Errorf("discover CRS rules: %w", err)
+		return "", fmt.Errorf("discover CRS rules: %w", err)
 	}
 	sort.Strings(rules)
 	for _, rule := range rules {
@@ -44,14 +47,37 @@ SecRule REQUEST_URI "@rx (?i)(\.\./|/etc/passwd|/\.git/)" "id:100002,phase:1,den
 		if data, err := os.ReadFile(config.RulesFile); err == nil {
 			directives += "\n" + string(data)
 		} else if !os.IsNotExist(err) {
-			return nil, err
+			return "", err
 		}
 	}
+	return directives, nil
+}
+
+func compileWAF(config Config, directives string) (*wafEngine, error) {
 	waf, err := coraza.NewWAF(coraza.NewWAFConfig().WithRequestBodyAccess().WithRequestBodyLimit(int(config.RequestBodyMax)).WithRootFS(normalizedFS{FS: coreruleset.FS}).WithDirectives(directives))
 	if err != nil {
 		return nil, fmt.Errorf("create Coraza WAF: %w", err)
 	}
 	return &wafEngine{waf: waf, requestBodyMax: config.RequestBodyMax}, nil
+}
+
+func newWAF(config Config) (*wafEngine, error) {
+	directives, err := baseDirectives(config)
+	if err != nil {
+		return nil, err
+	}
+	return compileWAF(config, directives)
+}
+
+// newTenantWAF compiles the same base ruleset as newWAF plus one tenant's own SecLang rules
+// appended after it - additive only, so a tenant's custom rules can never disable the baseline
+// CRS protection every tenant gets, only add their own detections on top.
+func newTenantWAF(config Config, customRules string) (*wafEngine, error) {
+	directives, err := baseDirectives(config)
+	if err != nil {
+		return nil, err
+	}
+	return compileWAF(config, directives+"\n"+customRules)
 }
 
 func (engine *wafEngine) inspect(request *http.Request) (*types.Interruption, error) {

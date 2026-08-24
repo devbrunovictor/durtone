@@ -41,6 +41,13 @@ export async function touchIdentityProviderSync(id: string) {
   await client`update identity_providers set last_sync_at = now(), updated_at = now() where id = ${id}`;
 }
 
+export type IdentityCredentialUpsert = {
+  externalId: string;
+  kind: string;
+  status: string;
+  createdExternallyAt: string | null;
+};
+
 export type IdentityUpsert = {
   externalId: string;
   name: string;
@@ -50,20 +57,37 @@ export type IdentityUpsert = {
   ipAddresses: string[];
   riskScore: number;
   lastSeenAt: string;
+  credentials?: IdentityCredentialUpsert[];
 };
 
 export async function upsertIdentities(tenantId: string, providerId: string, identities: IdentityUpsert[]) {
   const client = database();
   for (const identity of identities) {
-    await client.unsafe(
+    const [row] = await client.unsafe(
       `insert into identities (tenant_id, provider_id, external_id, name, kind, status, permissions, ip_addresses, risk_score, last_seen_at)
        values ($1, $2, $3, $4, $5, $6, '${jsonLiteral(identity.permissions)}'::jsonb, '${jsonLiteral(identity.ipAddresses)}'::jsonb, $7, $8)
        on conflict (provider_id, external_id) do update set
          name = excluded.name, kind = excluded.kind, status = excluded.status,
          permissions = excluded.permissions, ip_addresses = excluded.ip_addresses,
-         risk_score = excluded.risk_score, last_seen_at = excluded.last_seen_at, updated_at = now()`,
+         risk_score = excluded.risk_score, last_seen_at = excluded.last_seen_at, updated_at = now()
+       returning id`,
       [tenantId, providerId, identity.externalId, identity.name, identity.kind, identity.status, identity.riskScore, identity.lastSeenAt],
     );
+    if (row?.id && identity.credentials?.length) {
+      await upsertIdentityCredentials(tenantId, row.id, identity.credentials);
+    }
+  }
+}
+
+export async function upsertIdentityCredentials(tenantId: string, identityId: string, credentials: IdentityCredentialUpsert[]) {
+  const client = database();
+  for (const credential of credentials) {
+    await client`
+      insert into identity_credentials (tenant_id, identity_id, kind, external_id, status, created_externally_at)
+      values (${tenantId}, ${identityId}, ${credential.kind}, ${credential.externalId}, ${credential.status}, ${credential.createdExternallyAt})
+      on conflict (identity_id, external_id) do update set
+        status = excluded.status, created_externally_at = excluded.created_externally_at, updated_at = now()
+    `;
   }
 }
 

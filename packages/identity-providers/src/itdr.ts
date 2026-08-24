@@ -1,5 +1,17 @@
 export type IdentityKind = 'human' | 'service-account' | 'bot';
 
+// A single credential belonging to an identity - e.g. one AWS IAM access key - as its own record
+// instead of a status string folded into permissions[], which loses the credential's own id and
+// age. Only populated where the provider's API actually exposes individual credentials (AWS
+// access keys today); Keycloak/Okta/Google don't have an equivalent concept via the calls made
+// here, so this stays empty for those.
+export type IdentityCredentialRecord = {
+  externalId: string;
+  kind: 'access_key';
+  status: string;
+  createdExternallyAt: string | null;
+};
+
 export type IdentityRecord = {
   id: string;
   type: IdentityKind;
@@ -9,6 +21,7 @@ export type IdentityRecord = {
   permissions: string[];
   ipAddresses: string[];
   lastSeen: string;
+  credentials?: IdentityCredentialRecord[];
 };
 
 export type KeycloakUserLike = {
@@ -48,6 +61,12 @@ export function findStaleIdentities(identities: IdentityRecord[], staleAfterDays
   });
 }
 
+// Above this many distinct IPs seen for one identity, treat it as a location red flag - a human
+// or service account that shows up from a wide spread of addresses looks more like a shared/
+// leaked credential than normal usage. Only Keycloak (via its session list) collects any IPs
+// today, so this is a no-op (locationPenalty stays 0) for every other provider until they do too.
+const LOCATION_DIVERSITY_THRESHOLD = 3;
+
 export function buildIdentityRisk(identity: IdentityRecord) {
   const lastSeenAt = new Date(identity.lastSeen).getTime();
   const now = Date.now();
@@ -57,8 +76,10 @@ export function buildIdentityRisk(identity: IdentityRecord) {
   const stalePenalty = ageDays > 30 ? Math.min(35, Math.round(ageDays / 10)) : 0;
   const privilegePenalty = riskyPermissions * 18;
   const typePenalty = identity.type === 'service-account' ? 15 : identity.type === 'bot' ? 10 : 0;
+  const distinctIps = new Set(identity.ipAddresses).size;
+  const locationPenalty = distinctIps > LOCATION_DIVERSITY_THRESHOLD ? Math.min(20, (distinctIps - LOCATION_DIVERSITY_THRESHOLD) * 5) : 0;
 
-  return Math.min(100, 25 + healthPenalty + stalePenalty + privilegePenalty + typePenalty);
+  return Math.min(100, 25 + healthPenalty + stalePenalty + privilegePenalty + typePenalty + locationPenalty);
 }
 
 export function summarizeIdentities(identities: IdentityRecord[]) {

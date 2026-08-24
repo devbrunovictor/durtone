@@ -17,6 +17,8 @@ export type PersistedConfig = {
   upstream: string;
   mode: string;
   alertWebhookUrl?: string;
+  customRules?: string | null;
+  customRulesError?: string | null;
   settings?: Record<string, unknown>;
 };
 
@@ -54,7 +56,8 @@ export async function getPersistedConfig(tenantId: string): Promise<PersistedCon
   if (!client) return undefined;
 
   const rows = await client<PersistedConfig[]>`
-    select upstream, mode, alert_webhook_url as "alertWebhookUrl", settings
+    select upstream, mode, alert_webhook_url as "alertWebhookUrl", custom_rules as "customRules",
+      custom_rules_error as "customRulesError", settings
     from configs
     where tenant_id = ${tenantId}
     order by updated_at desc
@@ -86,9 +89,59 @@ export async function persistConfig(tenantId: string, config: PersistedConfig) {
   if (!client || !tenantId) return false;
 
   await client.unsafe(
-    `insert into configs (tenant_id, upstream, mode, alert_webhook_url, settings) values ($1, $2, $3, $4, '${jsonLiteral(config.settings ?? {})}'::jsonb)`,
-    [tenantId, config.upstream, config.mode, config.alertWebhookUrl ?? null],
+    `insert into configs (tenant_id, upstream, mode, alert_webhook_url, custom_rules, settings) values ($1, $2, $3, $4, $5, '${jsonLiteral(config.settings ?? {})}'::jsonb)`,
+    [tenantId, config.upstream, config.mode, config.alertWebhookUrl ?? null, config.customRules ?? null],
   );
+  return true;
+}
+
+/**
+ * Records whether a tenant's custom WAF rules compiled on DurtWall's most recent poll (see
+ * apps/durtwall's routing.go/wafCache) - reported back over the same edge heartbeat, since it's
+ * DurtWall (not the API) that actually knows if Coraza accepted the SecLang text. Updates the
+ * latest config row in place rather than inserting a new one - this is status metadata about an
+ * existing config, not a new tenant edit.
+ */
+export async function updateConfigRulesStatus(tenantId: string, error: string | null) {
+  const client = database();
+  if (!client) return false;
+  await client`
+    update configs set custom_rules_error = ${error}
+    where id = (select id from configs where tenant_id = ${tenantId} order by updated_at desc limit 1)
+  `;
+  return true;
+}
+
+export type PersistedSubscription = {
+  plan: string;
+  status: string;
+  provider: string;
+  providerSubscriptionId: string | null;
+  currentPeriodEnd: string | null;
+};
+
+export async function getTenantSubscription(tenantId: string): Promise<PersistedSubscription | undefined> {
+  const client = database();
+  if (!client) return undefined;
+  const [row] = await client<PersistedSubscription[]>`
+    select plan, status, provider, provider_subscription_id as "providerSubscriptionId", current_period_end as "currentPeriodEnd"
+    from subscriptions where tenant_id = ${tenantId}
+  `;
+  return row;
+}
+
+/** Upserts the tenant's single subscription row from a checkout creation or a webhook event. */
+export async function upsertSubscription(tenantId: string, input: { plan: string; status: string; provider: string; providerSubscriptionId?: string; currentPeriodEnd?: string | null }) {
+  const client = database();
+  if (!client) return false;
+  await client`
+    insert into subscriptions (tenant_id, plan, status, provider, provider_subscription_id, current_period_end)
+    values (${tenantId}, ${input.plan}, ${input.status}, ${input.provider}, ${input.providerSubscriptionId ?? null}, ${input.currentPeriodEnd ?? null})
+    on conflict (tenant_id) do update set
+      plan = excluded.plan, status = excluded.status, provider = excluded.provider,
+      provider_subscription_id = coalesce(excluded.provider_subscription_id, subscriptions.provider_subscription_id),
+      current_period_end = excluded.current_period_end, updated_at = now()
+  `;
   return true;
 }
 
@@ -208,6 +261,14 @@ export async function getPersistedCspmSummary(tenantId: string) {
   };
 }
 
+export type PersistedIdentityCredential = {
+  id: string;
+  kind: string;
+  externalId: string;
+  status: string;
+  createdExternallyAt: string | null;
+};
+
 export type PersistedIdentity = {
   id: string;
   providerId: string;
@@ -220,12 +281,13 @@ export type PersistedIdentity = {
   ipAddresses: string[];
   riskScore: number;
   lastSeenAt: string | null;
+  credentials: PersistedIdentityCredential[];
 };
 
 export async function listPersistedIdentities(tenantId: string): Promise<PersistedIdentity[] | undefined> {
   const client = database();
   if (!client) return undefined;
-  return client<PersistedIdentity[]>`
+  const rows = await client<Omit<PersistedIdentity, 'credentials'>[]>`
     select i.id, i.provider_id as "providerId", ip.kind as "providerKind", i.external_id as "externalId",
       i.name, i.kind, i.status, i.permissions, i.ip_addresses as "ipAddresses", i.risk_score as "riskScore",
       i.last_seen_at as "lastSeenAt"
@@ -234,6 +296,21 @@ export async function listPersistedIdentities(tenantId: string): Promise<Persist
     where i.tenant_id = ${tenantId}
     order by i.risk_score desc, i.name asc
   `;
+  if (rows.length === 0) return [];
+
+  const credentialRows = await client<Array<PersistedIdentityCredential & { identityId: string }>>`
+    select identity_id as "identityId", id, kind, external_id as "externalId", status, created_externally_at as "createdExternallyAt"
+    from identity_credentials
+    where tenant_id = ${tenantId}
+    order by created_externally_at asc nulls last
+  `;
+  const credentialsByIdentity = new Map<string, PersistedIdentityCredential[]>();
+  for (const row of credentialRows) {
+    const list = credentialsByIdentity.get(row.identityId) ?? [];
+    list.push({ id: row.id, kind: row.kind, externalId: row.externalId, status: row.status, createdExternallyAt: row.createdExternallyAt });
+    credentialsByIdentity.set(row.identityId, list);
+  }
+  return rows.map((row) => ({ ...row, credentials: credentialsByIdentity.get(row.id) ?? [] }));
 }
 
 export async function getPersistedIdentityHygiene(tenantId: string) {
@@ -428,6 +505,7 @@ export type EdgeRoute = {
   upstream: string;
   mode: string;
   alertWebhookUrl: string | null;
+  customRules: string | null;
   settings: Record<string, unknown>;
   knownEndpoints: EdgeRouteEndpointHint[];
 };
@@ -445,10 +523,10 @@ export async function listActiveRoutes(): Promise<EdgeRoute[]> {
   if (!client) return [];
   const routes = await client<Omit<EdgeRoute, 'knownEndpoints'>[]>`
     select d.hostname, d.tenant_id as "tenantId", c.upstream, c.mode,
-      c.alert_webhook_url as "alertWebhookUrl", c.settings
+      c.alert_webhook_url as "alertWebhookUrl", c.custom_rules as "customRules", c.settings
     from domains d
     join lateral (
-      select upstream, mode, alert_webhook_url, settings
+      select upstream, mode, alert_webhook_url, custom_rules, settings
       from configs
       where tenant_id = d.tenant_id
       order by updated_at desc

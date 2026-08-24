@@ -24,7 +24,7 @@ func TestApplyRoutingTableBuildsRoutesAndSkipsInvalidEntries(t *testing.T) {
 	}
 	defer server.close()
 
-	server.applyRoutingTable([]remoteRoute{
+	_, _ = server.applyRoutingTable([]remoteRoute{
 		{Hostname: "app.example.com", TenantID: "tenant-1", Upstream: upstream.URL, Mode: "monitor", Settings: map[string]interface{}{"stealth": true}},
 		{Hostname: "", TenantID: "tenant-2", Upstream: upstream.URL, Mode: "block"},          // missing hostname, skipped
 		{Hostname: "broken.example.com", TenantID: "tenant-3", Upstream: "not-a-url", Mode: "block"}, // invalid upstream, skipped
@@ -48,6 +48,67 @@ func TestApplyRoutingTableBuildsRoutesAndSkipsInvalidEntries(t *testing.T) {
 	fallback, ok := table["unknown-mode.example.com"]
 	if !ok || fallback.mode != "block" {
 		t.Fatalf("expected an unrecognized mode to default to block, got %+v", fallback)
+	}
+}
+
+func TestApplyRoutingTableCompilesPerTenantCustomRules(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(writer, "ok")
+	}))
+	defer upstream.Close()
+
+	server, err := newServer(defaultConfig())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer server.close()
+
+	_, ruleErrors := server.applyRoutingTable([]remoteRoute{
+		{Hostname: "custom.example.com", TenantID: "tenant-custom", Upstream: upstream.URL, Mode: "block", CustomRules: `SecRule REQUEST_URI "@streq /custom-blocked" "id:900001,phase:1,deny,status:451"`},
+	})
+	if err, ok := ruleErrors["tenant-custom"]; !ok || err != "" {
+		t.Fatalf("expected tenant-custom's rules to compile cleanly, got ruleErrors=%+v", ruleErrors)
+	}
+
+	table := *server.routes.Load()
+	route := table["custom.example.com"]
+	if route == nil || route.waf == nil {
+		t.Fatal("expected a compiled per-tenant waf engine on the route")
+	}
+	if route.waf == server.waf {
+		t.Fatal("expected a tenant with custom rules to get its own engine, not the shared base one")
+	}
+
+	response := httptest.NewRecorder()
+	server.ServeHTTP(response, httptest.NewRequest(http.MethodGet, "http://custom.example.com/custom-blocked", nil))
+	if response.Code != http.StatusUnavailableForLegalReasons {
+		t.Fatalf("expected the tenant's own custom rule to block this request with 451, got %d", response.Code)
+	}
+}
+
+func TestApplyRoutingTableFallsBackToBaseEngineOnInvalidCustomRules(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(writer, "ok")
+	}))
+	defer upstream.Close()
+
+	server, err := newServer(defaultConfig())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer server.close()
+
+	_, ruleErrors := server.applyRoutingTable([]remoteRoute{
+		{Hostname: "broken-rules.example.com", TenantID: "tenant-broken", Upstream: upstream.URL, Mode: "monitor", CustomRules: "this is not valid SecLang at all ###"},
+	})
+	if ruleErrors["tenant-broken"] == "" {
+		t.Fatal("expected invalid custom rules to report a compile error")
+	}
+
+	table := *server.routes.Load()
+	route := table["broken-rules.example.com"]
+	if route == nil || route.waf != server.waf {
+		t.Fatal("expected the tenant to fall back to the shared base engine when their custom rules fail to compile")
 	}
 }
 

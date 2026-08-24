@@ -14,6 +14,7 @@
         "@durtone/cloud-providers": "workspace:*",
         "@durtone/crypto": "workspace:*",
         "@durtone/identity-providers": "workspace:*",
+        "@durtone/payments": "workspace:*",
         "@supabase/supabase-js": "^2.112.3",
         "@upstash/redis": "^1.38.2",
         "drizzle-orm": "^0.45.2",
@@ -111,6 +112,10 @@
       "dependencies": {
         "@aws-sdk/client-iam": "^3.1115.0",
       },
+    },
+    "packages/payments": {
+      "name": "@durtone/payments",
+      "version": "0.1.0",
     },
     "packages/types": {
       "name": "@durtone/types",
@@ -231,6 +236,8 @@
     "@durtone/database": ["@durtone/database@workspace:packages/database"],
 
     "@durtone/identity-providers": ["@durtone/identity-providers@workspace:packages/identity-providers"],
+
+    "@durtone/payments": ["@durtone/payments@workspace:packages/payments"],
 
     "@durtone/types": ["@durtone/types@workspace:packages/types"],
 

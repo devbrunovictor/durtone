@@ -19,5 +19,19 @@ test('configSchema rejects an invalid payload', () => {
 });
 
 test('DEFAULT_WAF_CONFIG is a fresh unconfigured state, not shared mutable state', () => {
-  expect(DEFAULT_WAF_CONFIG).toEqual({ upstream: '', mode: 'monitor', alertWebhookUrl: '' });
+  expect(DEFAULT_WAF_CONFIG).toEqual({ upstream: '', mode: 'monitor', alertWebhookUrl: '', customRules: '' });
+});
+
+test('configSchema allows an empty upstream so custom rules can be saved on their own', () => {
+  const parsed = configSchema.parse({ upstream: '', mode: 'monitor', customRules: 'SecRule REQUEST_URI "@streq /x" "id:1,phase:1,deny"' });
+  expect(parsed.upstream).toBe('');
+});
+
+test('configSchema accepts custom SecLang rules text', () => {
+  const parsed = configSchema.parse({
+    upstream: 'http://localhost:3001',
+    mode: 'block',
+    customRules: 'SecRule REQUEST_URI "@streq /blocked" "id:900001,phase:1,deny,status:451"',
+  });
+  expect(parsed.customRules).toContain('id:900001');
 });

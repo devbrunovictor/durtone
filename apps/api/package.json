@@ -18,6 +18,7 @@
     "@durtone/cloud-providers": "workspace:*",
     "@durtone/crypto": "workspace:*",
     "@durtone/identity-providers": "workspace:*",
+    "@durtone/payments": "workspace:*",
     "@supabase/supabase-js": "^2.112.3",
     "@upstash/redis": "^1.38.2",
     "drizzle-orm": "^0.45.2",

@@ -13,4 +13,5 @@ export const NAV_ITEMS = [
 export const ACCOUNT_NAV_ITEMS = [
   { href: "/dashboard/account/tenant", label: "Tenant" },
   { href: "/dashboard/account/users", label: "Usuários" },
+  { href: "/dashboard/account/billing", label: "Cobrança" },
 ];

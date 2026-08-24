@@ -111,6 +111,15 @@ export async function listAwsIamIdentities(config: AwsIamConfig): Promise<Identi
 
   for (const user of users.Users ?? []) {
     const accessKeys = await client.send(new ListAccessKeysCommand({ UserName: user.UserName }));
+    // Each access key becomes its own credential record (id/status/age) instead of only a status
+    // string folded into permissions[] - permissions[] is kept too, unchanged, for anything still
+    // reading it.
+    const credentials = (accessKeys.AccessKeyMetadata ?? []).map((key) => ({
+      externalId: key.AccessKeyId ?? 'unknown',
+      kind: 'access_key' as const,
+      status: key.Status ?? 'unknown',
+      createdExternallyAt: key.CreateDate?.toISOString() ?? null,
+    }));
     identities.push(asIdentity({
       id: user.UserId ?? user.UserName ?? crypto.randomUUID(),
       type: 'service-account',
@@ -120,6 +129,7 @@ export async function listAwsIamIdentities(config: AwsIamConfig): Promise<Identi
       permissions: accessKeys.AccessKeyMetadata?.map((key) => key.Status ?? 'unknown') ?? [],
       ipAddresses: [],
       lastSeen: user.PasswordLastUsed?.toISOString() ?? new Date(0).toISOString(),
+      credentials,
     }));
   }
 

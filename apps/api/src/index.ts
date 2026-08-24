@@ -5,10 +5,13 @@ import { buildIdentityProviderConfig, revokeIdentity, testConnection as testIden
 import { testCloudAccountConnection } from '@durtone/cloud-providers';
 import { getDiscoveryStats, ingestLogs, listEndpoints, listRequestLogs, replaceOpenApi } from './discovery';
 import { configSchema, DEFAULT_WAF_CONFIG } from './config';
-import { listHoneytokenCallbacks, recordHoneytokenCallback } from './honeytokens';
+import { decodeHoneytokenTenantId, listHoneytokenCallbacks, recordHoneytokenCallback } from './honeytokens';
+import { sendWebhookAlert } from './alerts';
+import { checkoutRequestSchema, parseBillingWebhookEvent, PLAN_LABELS, planProductId, statusForBillingEvent } from './billing';
+import { createSubscriptionCheckout } from '@durtone/payments';
 import { getCspmSummary } from './cspm';
 import { checkCertificate, deleteCertificate, FlyRateLimitError, requestCertificate, type FlyCertificateStatus } from './flyCerts';
-import { deleteCloudAccount, deleteDomain, deleteIdentityProvider, deleteInvitation, deleteTenantMembership, ensureUserProfile, findInvitationByToken, generateUniqueTenantSlug, getCloudAccountCredential, getDomain, getIdentityForRevoke, getIdentityProviderCredential, getPersistedConfig, getPersistedCspmSummary, getPersistedDiscoveryStats, getPersistedIdentityHygiene, getTenant, insertCloudAccount, insertDomain, insertIdentityProvider, insertInvitation, insertMembership, insertTenant, listActiveRoutes, listCloudAccounts, listCorrelations, listDomains, listIdentityProviders, listInvitations, listPendingDomains, listPersistedEndpoints, listPersistedIdentities, listPersistedLogs, listTenantMembers, listUserMemberships, listWorkerHeartbeats, markInvitationAccepted, persistConfig, persistEndpoints, persistLogs, persistScan, recordAuditLog, recordObservedEndpoint, updateCloudAccount, updateCloudAccountHealth, updateDomainStatus, updateIdentityProvider, updateIdentityProviderHealth, updateIdentityStatus, updateTenantMembershipRole, updateTenantName, updateTenantSettings, upsertWorkerHeartbeat, type PersistedScan } from './storage';
+import { deleteCloudAccount, deleteDomain, deleteIdentityProvider, deleteInvitation, deleteTenantMembership, ensureUserProfile, findInvitationByToken, generateUniqueTenantSlug, getCloudAccountCredential, getDomain, getIdentityForRevoke, getIdentityProviderCredential, getPersistedConfig, getPersistedCspmSummary, getPersistedDiscoveryStats, getPersistedIdentityHygiene, getTenant, getTenantSubscription, insertCloudAccount, insertDomain, insertIdentityProvider, insertInvitation, insertMembership, insertTenant, listActiveRoutes, listCloudAccounts, listCorrelations, listDomains, listIdentityProviders, listInvitations, listPendingDomains, listPersistedEndpoints, listPersistedIdentities, listPersistedLogs, listTenantMembers, listUserMemberships, listWorkerHeartbeats, markInvitationAccepted, persistConfig, persistEndpoints, persistLogs, persistScan, recordAuditLog, recordObservedEndpoint, updateCloudAccount, updateCloudAccountHealth, updateConfigRulesStatus, updateDomainStatus, updateIdentityProvider, updateIdentityProviderHealth, updateIdentityStatus, updateTenantMembershipRole, updateTenantName, updateTenantSettings, upsertSubscription, upsertWorkerHeartbeat, type PersistedScan } from './storage';
 import { correlateGuardianChange, correlateWafAttack, type CspmChange, type WafAttack } from './correlation';
 import { onEvent, publishEvent } from './eventBus';
 import { buildExecutiveReport } from './report';
@@ -183,7 +186,7 @@ const app = new Elysia()
       set.status = fleet.status;
       return { error: fleet.error };
     }
-    const input = body as { routesApplied?: unknown; honeypotMode?: unknown; honeypotHealthy?: unknown };
+    const input = body as { routesApplied?: unknown; honeypotMode?: unknown; honeypotHealthy?: unknown; ruleErrors?: unknown };
     const honeypotHealthy = input.honeypotHealthy !== false;
     await upsertWorkerHeartbeat('durtwall', {
       status: honeypotHealthy ? 'healthy' : 'unhealthy',
@@ -193,6 +196,14 @@ const app = new Elysia()
         honeypotHealthy,
       },
     });
+    // Per-tenant custom-WAF-rule compile status for this poll (empty string = compiled fine) -
+    // see apps/durtwall's routing.go/wafCache. Only tenants with non-empty customRules are ever
+    // included, so this never touches tenants who haven't written any.
+    if (input.ruleErrors && typeof input.ruleErrors === 'object') {
+      for (const [tenantId, error] of Object.entries(input.ruleErrors as Record<string, unknown>)) {
+        await updateConfigRulesStatus(tenantId, typeof error === 'string' && error ? error : null);
+      }
+    }
     return { ok: true };
   })
   .post('/api/v1/openapi', ({ body, set }) => {
@@ -430,6 +441,8 @@ const app = new Elysia()
       upstream: persisted.upstream,
       mode: persisted.mode as 'block' | 'monitor',
       alertWebhookUrl: persisted.alertWebhookUrl ?? '',
+      customRules: persisted.customRules ?? '',
+      customRulesError: persisted.customRulesError ?? null,
       ...(persisted.settings ?? {}),
     };
   })
@@ -445,12 +458,83 @@ const app = new Elysia()
         upstream: response.upstream,
         mode: response.mode,
         alertWebhookUrl: response.alertWebhookUrl,
+        customRules: response.customRules,
       });
       return response;
     } catch {
       set.status = 400;
       return { error: 'invalid WAF configuration' };
     }
+  })
+  .get('/api/v1/billing/plans', () => ({ plans: Object.entries(PLAN_LABELS).map(([id, label]) => ({ id, label, available: Boolean(planProductId(id)) })) }))
+  .get('/api/v1/billing/subscription', async ({ request, set }) => {
+    const tenant = await requireTenant(request);
+    if (!tenant.ok) {
+      set.status = tenant.status;
+      return { error: tenant.error };
+    }
+    const subscription = await getTenantSubscription(tenant.tenantId);
+    return subscription ?? { plan: null, status: 'none', provider: null, providerSubscriptionId: null, currentPeriodEnd: null };
+  })
+  .post('/api/v1/billing/checkout', async ({ body, request, set }) => {
+    const tenant = await requireTenant(request);
+    if (!tenant.ok) {
+      set.status = tenant.status;
+      return { error: tenant.error };
+    }
+    const apiKey = process.env.ABACATEPAY_API_KEY;
+    if (!apiKey) {
+      set.status = 503;
+      return { error: 'billing_not_configured' };
+    }
+    try {
+      const { plan } = checkoutRequestSchema.parse(body);
+      const productId = planProductId(plan);
+      if (!productId) {
+        set.status = 400;
+        return { error: `plan "${plan}" has no AbacatePay product configured` };
+      }
+      const checkout = await createSubscriptionCheckout(apiKey, {
+        productId,
+        externalId: tenant.tenantId,
+        completionUrl: process.env.ABACATEPAY_COMPLETION_URL,
+      });
+      await upsertSubscription(tenant.tenantId, { plan, status: 'pending', provider: 'abacatepay', providerSubscriptionId: checkout.id });
+      return { url: checkout.url };
+    } catch (error) {
+      set.status = 502;
+      return { error: error instanceof Error ? error.message : 'checkout creation failed' };
+    }
+  })
+  .post('/api/v1/billing/webhook', async ({ body, query, set }) => {
+    // AbacatePay's docs don't document a signature header for webhooks - a secret we chose
+    // ourselves and embedded in the registered endpoint URL (see packages/payments'
+    // registerWebhook) is the one verification mechanism guaranteed to work regardless of what
+    // (if anything) they echo back.
+    const expectedSecret = process.env.ABACATEPAY_WEBHOOK_SECRET;
+    if (!expectedSecret || query.secret !== expectedSecret) {
+      set.status = 401;
+      return { error: 'invalid webhook secret' };
+    }
+    const parsed = parseBillingWebhookEvent(body);
+    if (!parsed) {
+      set.status = 400;
+      return { error: 'unrecognized webhook payload' };
+    }
+    await upsertSubscription(parsed.tenantId, {
+      plan: (await getTenantSubscription(parsed.tenantId))?.plan ?? 'starter',
+      status: statusForBillingEvent(parsed.event),
+      provider: 'abacatepay',
+      providerSubscriptionId: parsed.subscriptionId,
+    });
+    await recordAuditLog({
+      tenantId: parsed.tenantId,
+      actorType: 'system',
+      actorId: 'abacatepay-webhook',
+      action: 'billing.event',
+      metadata: { event: parsed.event, status: parsed.status },
+    });
+    return { ok: true };
   })
   .get('/api/v1/tenants', async ({ request, set }) => {
     const result = await authenticateRequest(request);
@@ -973,9 +1057,24 @@ const app = new Elysia()
       durtscope: { ...heartbeatFor('durtscope'), providers: identityProviders ?? [] },
     };
   })
-  .post('/api/v1/honeytokens/callback', ({ body, set }) => {
+  .post('/api/v1/honeytokens/callback', async ({ body, set }) => {
     try {
-      return { accepted: true, event: recordHoneytokenCallback(body) };
+      const event = recordHoneytokenCallback(body);
+      const tenantId = decodeHoneytokenTenantId(event.token);
+      if (tenantId) {
+        const config = await getPersistedConfig(tenantId);
+        if (config?.alertWebhookUrl) {
+          void sendWebhookAlert(config.alertWebhookUrl, `DurtOne: um honeytoken foi usado (origem: ${event.source ?? 'desconhecida'}) - isso costuma indicar uma credencial vazada sendo explorada por um atacante.`);
+        }
+        await recordAuditLog({
+          tenantId,
+          actorType: 'system',
+          actorId: 'honeytoken-callback',
+          action: 'honeytoken.triggered',
+          metadata: { source: event.source ?? null },
+        });
+      }
+      return { accepted: true, event };
     } catch {
       set.status = 400;
       return { error: 'invalid honeytoken callback' };

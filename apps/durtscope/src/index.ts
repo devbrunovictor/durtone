@@ -21,6 +21,7 @@ async function syncProvider(row: DueIdentityProvider) {
     ipAddresses: identity.ipAddresses,
     riskScore: buildIdentityRisk(identity),
     lastSeenAt: identity.lastSeen,
+    credentials: identity.credentials,
   })));
   await touchIdentityProviderSync(row.id);
   await updateIdentityProviderHealth(row.id, { status: 'healthy' });

@@ -26,6 +26,10 @@ type remoteRoute struct {
 	Mode            string                 `json:"mode"`
 	AlertWebhookURL string                 `json:"alertWebhookUrl"`
 	Settings        map[string]interface{} `json:"settings"`
+	// CustomRules is the tenant's own SecLang text (dashboard "Regras" tab), stacked on top of
+	// the shared base ruleset for this tenant only - see wafCache/newTenantWAF. Empty for the
+	// (typical) tenant who hasn't added any.
+	CustomRules string `json:"customRules"`
 	// KnownEndpoints is DurtShield's discovered-endpoint data for this tenant, used by the
 	// synthetic honeypot (honeypot.go) to mimic the tenant's real API shape instead of a generic
 	// decoy. Populated by apps/api's storage.listActiveRoutes.
@@ -81,24 +85,28 @@ func (server *proxyServer) pollRoutingTableOnce(ctx context.Context, client *htt
 		log.Printf("durtwall: routing table poll decode failed: %v", err)
 		return
 	}
-	routesApplied := server.applyRoutingTable(parsed.Routes)
-	server.sendHeartbeat(ctx, client, routesApplied)
+	routesApplied, ruleErrors := server.applyRoutingTable(parsed.Routes)
+	server.sendHeartbeat(ctx, client, routesApplied, ruleErrors)
 }
 
 type heartbeatPayload struct {
-	RoutesApplied   int    `json:"routesApplied"`
-	HoneypotMode    string `json:"honeypotMode"`
-	HoneypotHealthy bool   `json:"honeypotHealthy"`
+	RoutesApplied   int               `json:"routesApplied"`
+	HoneypotMode    string            `json:"honeypotMode"`
+	HoneypotHealthy bool              `json:"honeypotHealthy"`
+	RuleErrors      map[string]string `json:"ruleErrors,omitempty"`
 }
 
 // sendHeartbeat piggybacks on the same 15s cycle as the routing table poll - one fewer timer, and
 // it only makes sense to report "DurtWall is healthy" right after actually confirming it can talk
-// to the control plane. Reuses the same authenticated client/fleet token.
-func (server *proxyServer) sendHeartbeat(ctx context.Context, client *http.Client, routesApplied int) {
+// to the control plane. Reuses the same authenticated client/fleet token. ruleErrors carries the
+// per-tenant custom-WAF-rule compile status for every tenant with non-empty CustomRules this poll
+// (empty string = compiled fine) - the API persists it so the dashboard can show it.
+func (server *proxyServer) sendHeartbeat(ctx context.Context, client *http.Client, routesApplied int, ruleErrors map[string]string) {
 	body, err := json.Marshal(heartbeatPayload{
 		RoutesApplied:   routesApplied,
 		HoneypotMode:    server.honeypotMode,
 		HoneypotHealthy: server.honeypot.Healthy(ctx),
+		RuleErrors:      ruleErrors,
 	})
 	if err != nil {
 		return
@@ -123,8 +131,12 @@ func (server *proxyServer) sendHeartbeat(ctx context.Context, client *http.Clien
 // applyRoutingTable replaces the whole routing table on every poll rather than diffing against the
 // previous one - simpler, and rebuilding a handful of *httputil.ReverseProxy values every 15s is
 // cheap. Revisit with an actual diff if the tenant count ever makes that measurably expensive.
-func (server *proxyServer) applyRoutingTable(remoteRoutes []remoteRoute) int {
+// Returns the number of routes applied and, for every tenant with non-empty CustomRules this
+// poll, whether their custom WAF rules compiled ("" = fine, otherwise the compile error) - see
+// sendHeartbeat, which reports this back to the control plane.
+func (server *proxyServer) applyRoutingTable(remoteRoutes []remoteRoute) (int, map[string]string) {
 	table := routingTable{}
+	ruleErrors := map[string]string{}
 	for _, remote := range remoteRoutes {
 		if remote.Hostname == "" || remote.TenantID == "" {
 			continue
@@ -142,6 +154,19 @@ func (server *proxyServer) applyRoutingTable(remoteRoutes []remoteRoute) int {
 		for _, hint := range remote.KnownEndpoints {
 			knownEndpoints = append(knownEndpoints, knownEndpoint{method: hint.Method, path: hint.Path, documented: hint.Documented})
 		}
+		// Custom rules only ever ADD a per-tenant engine on top of the shared base one - a
+		// compile failure falls back to the base engine (the tenant keeps the baseline
+		// protection, just not their broken addition) rather than breaking their traffic.
+		waf := server.waf
+		if remote.CustomRules != "" {
+			if engine, err := server.wafCache.get(server.config, remote.CustomRules); err != nil {
+				ruleErrors[remote.TenantID] = err.Error()
+				log.Printf("durtwall: tenant %s custom WAF rules failed to compile, falling back to base rules: %v", remote.TenantID, err)
+			} else {
+				waf = engine
+				ruleErrors[remote.TenantID] = ""
+			}
+		}
 		table[remote.Hostname] = &tenantRoute{
 			tenantID:        remote.TenantID,
 			mode:            mode,
@@ -151,11 +176,12 @@ func (server *proxyServer) applyRoutingTable(remoteRoutes []remoteRoute) int {
 			honeytokens:     boolSetting(remote.Settings, "honeytokens"),
 			proxy:           httputil.NewSingleHostReverseProxy(parsed),
 			knownEndpoints:  knownEndpoints,
+			waf:             waf,
 		}
 	}
 	server.routes.Store(&table)
 	log.Printf("durtwall: applied routing table (%d routes)", len(table))
-	return len(table)
+	return len(table), ruleErrors
 }
 
 func boolSetting(settings map[string]interface{}, key string) bool {

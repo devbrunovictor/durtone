@@ -62,7 +62,11 @@ func (*syntheticHoneypot) Respond(_ context.Context, route *tenantRoute, request
 	}
 	status := syntheticStatusCode(request.Method, match)
 	body := syntheticBody(request, match)
-	if injected, ok := injectHoneytoken(body, "application/json"); ok {
+	tenantID := ""
+	if route != nil {
+		tenantID = route.tenantID
+	}
+	if injected, ok := injectHoneytoken(body, "application/json", tenantID); ok {
 		body = injected
 	}
 

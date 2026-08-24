@@ -65,3 +65,15 @@ test('normalizeKeycloakUsers carries through session ip addresses', () => {
 
   expect(identities[0]?.ipAddresses).toEqual(['203.0.113.5', '203.0.113.5', '198.51.100.9']);
 });
+
+test('risk scoring factors in location: many distinct IPs raises the score', () => {
+  const base: IdentityRecord = {
+    id: 'u-1', type: 'human', provider: 'keycloak', name: 'alice', status: 'active',
+    permissions: [], ipAddresses: [], lastSeen: new Date().toISOString(),
+  };
+  const fewIps: IdentityRecord = { ...base, ipAddresses: ['203.0.113.1', '203.0.113.2'] };
+  const manyIps: IdentityRecord = { ...base, ipAddresses: ['203.0.113.1', '203.0.113.2', '203.0.113.3', '198.51.100.1', '198.51.100.2'] };
+
+  expect(buildIdentityRisk(manyIps)).toBeGreaterThan(buildIdentityRisk(fewIps));
+  expect(buildIdentityRisk(fewIps)).toBe(buildIdentityRisk(base));
+});
