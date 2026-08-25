@@ -11,7 +11,7 @@ import { checkoutRequestSchema, parseBillingWebhookEvent, PLAN_LABELS, planProdu
 import { createSubscriptionCheckout } from '@durtone/payments';
 import { getCspmSummary } from './cspm';
 import { checkCertificate, deleteCertificate, FlyRateLimitError, requestCertificate, type FlyCertificateStatus } from './flyCerts';
-import { deleteCloudAccount, deleteDomain, deleteIdentityProvider, deleteInvitation, deleteTenantMembership, ensureUserProfile, findInvitationByToken, generateUniqueTenantSlug, getCloudAccountCredential, getDomain, getIdentityForRevoke, getIdentityProviderCredential, getPersistedConfig, getPersistedCspmSummary, getPersistedDiscoveryStats, getPersistedIdentityHygiene, getTenant, getTenantSubscription, insertCloudAccount, insertDomain, insertIdentityProvider, insertInvitation, insertMembership, insertTenant, listActiveRoutes, listCloudAccounts, listCorrelations, listDomains, listIdentityProviders, listInvitations, listPendingDomains, listPersistedEndpoints, listPersistedIdentities, listPersistedLogs, listTenantMembers, listUserMemberships, listWorkerHeartbeats, markInvitationAccepted, persistConfig, persistEndpoints, persistLogs, persistScan, recordAuditLog, recordObservedEndpoint, updateCloudAccount, updateCloudAccountHealth, updateConfigRulesStatus, updateDomainStatus, updateIdentityProvider, updateIdentityProviderHealth, updateIdentityStatus, updateTenantMembershipRole, updateTenantName, updateTenantSettings, upsertSubscription, upsertWorkerHeartbeat, type PersistedScan } from './storage';
+import { deleteCloudAccount, deleteDomain, deleteIdentityProvider, deleteInvitation, deleteTenantMembership, ensureUserProfile, findInvitationByToken, generateUniqueTenantSlug, getCloudAccountCredential, getDomain, getIdentityForRevoke, getIdentityProviderCredential, getPersistedConfig, getPersistedCspmSummary, getPersistedDiscoveryStats, getPersistedIdentityHygiene, getTenant, getTenantSubscription, insertCloudAccount, insertDomain, insertIdentityProvider, insertInvitation, insertMembership, insertTenant, listActiveRoutes, listBlockedIps, listCloudAccounts, listCorrelations, listDomains, listIdentityProviders, listInvitations, listPendingDomains, listPersistedEndpoints, listPersistedIdentities, listPersistedLogs, listTenantMembers, listUserMemberships, listWorkerHeartbeats, markInvitationAccepted, persistConfig, persistEndpoints, persistLogs, persistScan, recordAuditLog, recordBlockedIp, recordHoneytokenEvent, recordObservedEndpoint, updateCloudAccount, updateCloudAccountHealth, updateConfigRulesStatus, updateDomainStatus, updateIdentityProvider, updateIdentityProviderHealth, updateIdentityStatus, updateTenantMembershipRole, updateTenantName, updateTenantSettings, upsertSubscription, upsertWorkerHeartbeat, type PersistedScan } from './storage';
 import { correlateGuardianChange, correlateWafAttack, type CspmChange, type WafAttack } from './correlation';
 import { onEvent, publishEvent } from './eventBus';
 import { buildExecutiveReport } from './report';
@@ -186,7 +186,7 @@ const app = new Elysia()
       set.status = fleet.status;
       return { error: fleet.error };
     }
-    const input = body as { routesApplied?: unknown; honeypotMode?: unknown; honeypotHealthy?: unknown; ruleErrors?: unknown };
+    const input = body as { routesApplied?: unknown; honeypotMode?: unknown; honeypotHealthy?: unknown; ruleErrors?: unknown; blockedIps?: unknown };
     const honeypotHealthy = input.honeypotHealthy !== false;
     await upsertWorkerHeartbeat('durtwall', {
       status: honeypotHealthy ? 'healthy' : 'unhealthy',
@@ -204,7 +204,29 @@ const app = new Elysia()
         await updateConfigRulesStatus(tenantId, typeof error === 'string' && error ? error : null);
       }
     }
+    // IPs a DurtWall instance saw hit a honeypot (isScanner()/deception.go) since its last
+    // heartbeat, keyed by tenant. TTL comes from that tenant's own configs.ip_block_ttl_seconds
+    // (read server-side in recordBlockedIp), not trusted from the edge. Every other fleet
+    // instance picks the block up on its next routing-table poll (~15s), so a fast multi-instance
+    // scan can land a handful of extra hits elsewhere before the block is fleet-wide - accepted
+    // tradeoff, same cadence the rest of the fleet already runs on.
+    if (input.blockedIps && typeof input.blockedIps === 'object') {
+      for (const [tenantId, ips] of Object.entries(input.blockedIps as Record<string, unknown>)) {
+        if (!Array.isArray(ips)) continue;
+        for (const ip of ips) {
+          if (typeof ip === 'string' && ip) await recordBlockedIp(tenantId, ip);
+        }
+      }
+    }
     return { ok: true };
+  })
+  .get('/api/v1/blocked-ips', async ({ request, set }) => {
+    const tenant = await requireTenant(request);
+    if (!tenant.ok) {
+      set.status = tenant.status;
+      return { error: tenant.error };
+    }
+    return { blockedIps: await listBlockedIps(tenant.tenantId) };
   })
   .post('/api/v1/openapi', ({ body, set }) => {
     try {
@@ -443,6 +465,9 @@ const app = new Elysia()
       alertWebhookUrl: persisted.alertWebhookUrl ?? '',
       customRules: persisted.customRules ?? '',
       customRulesError: persisted.customRulesError ?? null,
+      honeypotMode: persisted.honeypotMode ?? 'dynamic',
+      honeypotStaticTemplate: persisted.honeypotStaticTemplate ?? null,
+      ipBlockTtlSeconds: persisted.ipBlockTtlSeconds ?? 86400,
       ...(persisted.settings ?? {}),
     };
   })
@@ -459,6 +484,9 @@ const app = new Elysia()
         mode: response.mode,
         alertWebhookUrl: response.alertWebhookUrl,
         customRules: response.customRules,
+        honeypotMode: response.honeypotMode,
+        honeypotStaticTemplate: response.honeypotStaticTemplate,
+        ipBlockTtlSeconds: response.ipBlockTtlSeconds,
       });
       return response;
     } catch {
@@ -1062,16 +1090,17 @@ const app = new Elysia()
       const event = recordHoneytokenCallback(body);
       const tenantId = decodeHoneytokenTenantId(event.token);
       if (tenantId) {
+        const isFirstUse = await recordHoneytokenEvent(event.token, tenantId);
         const config = await getPersistedConfig(tenantId);
-        if (config?.alertWebhookUrl) {
-          void sendWebhookAlert(config.alertWebhookUrl, `DurtOne: um honeytoken foi usado (origem: ${event.source ?? 'desconhecida'}) - isso costuma indicar uma credencial vazada sendo explorada por um atacante.`);
+        if (isFirstUse && config?.alertWebhookUrl) {
+          void sendWebhookAlert(config.alertWebhookUrl, `DurtOne: um honeytoken foi usado pela primeira vez (origem: ${event.source ?? 'desconhecida'}) - isso costuma indicar uma credencial vazada sendo explorada por um atacante.`);
         }
         await recordAuditLog({
           tenantId,
           actorType: 'system',
           actorId: 'honeytoken-callback',
           action: 'honeytoken.triggered',
-          metadata: { source: event.source ?? null },
+          metadata: { source: event.source ?? null, isFirstUse },
         });
       }
       return { accepted: true, event };

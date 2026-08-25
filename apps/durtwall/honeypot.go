@@ -7,7 +7,7 @@ import (
 	"strings"
 )
 
-// honeypotStrategy responds to a request isScanner flagged, instead of forwarding it to the real
+// honeypotStrategy responds to a request isOWASPProbe flagged, instead of forwarding it to the real
 // upstream. syntheticHoneypot (below) is the default and only one wired up on the shared,
 // multi-tenant fleet: it fabricates the response in-process, so it needs no per-tenant isolated
 // infra. dockerHoneypotManager (deception.go) implements the same interface for standalone/local
@@ -33,9 +33,10 @@ type honeypotStrategy interface {
 // knownEndpoint is DurtShield's discovery data for one tenant (apps/api's `endpoints` table),
 // synced into tenantRoute.knownEndpoints via the routing table poll (routing.go).
 type knownEndpoint struct {
-	method     string
-	path       string
-	documented bool
+	method        string
+	path          string
+	documented    bool
+	responseShape map[string]string
 }
 
 // syntheticHoneypot fabricates a plausible response instead of running anything. It uses the
@@ -56,20 +57,40 @@ func (*syntheticHoneypot) Close() {}
 func (*syntheticHoneypot) Healthy(context.Context) bool { return true }
 
 func (*syntheticHoneypot) Respond(_ context.Context, route *tenantRoute, request *http.Request, writer http.ResponseWriter) (int, error) {
+	// Static mode: the tenant's admin wrote this exact decoy by hand (dashboard "Decepção" tab) -
+	// serve it verbatim instead of fabricating one. Falls through to dynamic if the tenant picked
+	// static but never actually saved a template.
+	if route != nil && route.honeypotMode == "static" && route.honeypotStaticTemplate != nil {
+		return respondWithStaticTemplate(route, writer)
+	}
+
 	var match *knownEndpoint
 	if route != nil {
 		match = bestMatchingEndpoint(route.knownEndpoints, request.Method, request.URL.Path)
 	}
 	status := syntheticStatusCode(request.Method, match)
 	body := syntheticBody(request, match)
-	tenantID := ""
-	if route != nil {
-		tenantID = route.tenantID
-	}
-	if injected, ok := injectHoneytoken(body, "application/json", tenantID); ok {
+	if injected, ok := injectHoneytoken(body, "application/json", route); ok {
 		body = injected
 	}
 
+	writer.Header().Set("Content-Type", "application/json")
+	writer.WriteHeader(status)
+	_, err := writer.Write(body)
+	return status, err
+}
+
+func respondWithStaticTemplate(route *tenantRoute, writer http.ResponseWriter) (int, error) {
+	status := route.honeypotStaticTemplate.Status
+	if status == 0 {
+		status = http.StatusOK
+	}
+	body := []byte(route.honeypotStaticTemplate.Body)
+	// injectHoneytoken only touches valid-JSON bodies; a non-JSON static template is still served
+	// as-is, just without a honeytoken injected into it.
+	if injected, ok := injectHoneytoken(body, "application/json", route); ok {
+		body = injected
+	}
 	writer.Header().Set("Content-Type", "application/json")
 	writer.WriteHeader(status)
 	_, err := writer.Write(body)
@@ -119,11 +140,11 @@ func syntheticStatusCode(method string, match *knownEndpoint) int {
 	}
 }
 
-// syntheticBody builds a generic-but-plausible JSON object shaped by the request path itself: the
-// last numeric/opaque segment is treated as a resource id, and the segment before it names the
-// resource key. There's no real field-level schema to draw from - the OpenAPI spec a tenant
-// uploads isn't persisted with response schemas today (tracked as backlog) - so this stays
-// intentionally generic rather than pretending to know fields it doesn't.
+// syntheticBody builds the dynamic honeypot's fabricated JSON body. When the matched endpoint has
+// a responseShape (field name -> JSON type, sampled from a real response by apps/api's discovery
+// pipeline), it fills that skeleton with plausible fake values per type - the tenant's real field
+// names, fake data. Otherwise (no shape sampled yet) it falls back to the generic path-derived
+// {id,data} envelope this always used.
 func syntheticBody(request *http.Request, match *knownEndpoint) []byte {
 	segments := strings.Split(strings.Trim(request.URL.Path, "/"), "/")
 	resource, id := "resource", ""
@@ -139,9 +160,14 @@ func syntheticBody(request *http.Request, match *knownEndpoint) []byte {
 		break
 	}
 
-	payload := map[string]interface{}{
-		"id":   id,
-		"data": map[string]interface{}{"id": id, "type": resource, "status": "ok"},
+	var payload map[string]interface{}
+	if match != nil && len(match.responseShape) > 0 {
+		payload = fabricateFromShape(match.responseShape)
+	} else {
+		payload = map[string]interface{}{
+			"id":   id,
+			"data": map[string]interface{}{"id": id, "type": resource, "status": "ok"},
+		}
 	}
 	if match != nil {
 		payload["path"] = match.path
@@ -151,6 +177,27 @@ func syntheticBody(request *http.Request, match *knownEndpoint) []byte {
 		return []byte(`{"status":"ok"}`)
 	}
 	return body
+}
+
+// fabricateFromShape fills a real field-name skeleton with plausible fake values by JSON type -
+// never the real values, only the real field names/types (apps/api's endpoints.response_shape).
+func fabricateFromShape(shape map[string]string) map[string]interface{} {
+	result := make(map[string]interface{}, len(shape))
+	for field, kind := range shape {
+		switch kind {
+		case "number":
+			result[field] = 1
+		case "boolean":
+			result[field] = true
+		case "array":
+			result[field] = []interface{}{}
+		case "object":
+			result[field] = map[string]interface{}{}
+		default: // "string" and anything unrecognized
+			result[field] = "string"
+		}
+	}
+	return result
 }
 
 // looksLikeIdentifier is a coarse heuristic for "this path segment is a value, not a resource

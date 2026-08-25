@@ -20,6 +20,9 @@ export type PersistedConfig = {
   customRules?: string | null;
   customRulesError?: string | null;
   settings?: Record<string, unknown>;
+  honeypotMode?: string;
+  honeypotStaticTemplate?: { status: number; body: string } | null;
+  ipBlockTtlSeconds?: number;
 };
 
 export type PersistedEndpoint = {
@@ -57,7 +60,8 @@ export async function getPersistedConfig(tenantId: string): Promise<PersistedCon
 
   const rows = await client<PersistedConfig[]>`
     select upstream, mode, alert_webhook_url as "alertWebhookUrl", custom_rules as "customRules",
-      custom_rules_error as "customRulesError", settings
+      custom_rules_error as "customRulesError", settings, honeypot_mode as "honeypotMode",
+      honeypot_static_template as "honeypotStaticTemplate", ip_block_ttl_seconds as "ipBlockTtlSeconds"
     from configs
     where tenant_id = ${tenantId}
     order by updated_at desc
@@ -89,8 +93,17 @@ export async function persistConfig(tenantId: string, config: PersistedConfig) {
   if (!client || !tenantId) return false;
 
   await client.unsafe(
-    `insert into configs (tenant_id, upstream, mode, alert_webhook_url, custom_rules, settings) values ($1, $2, $3, $4, $5, '${jsonLiteral(config.settings ?? {})}'::jsonb)`,
-    [tenantId, config.upstream, config.mode, config.alertWebhookUrl ?? null, config.customRules ?? null],
+    `insert into configs (tenant_id, upstream, mode, alert_webhook_url, custom_rules, settings, honeypot_mode, honeypot_static_template, ip_block_ttl_seconds)
+     values ($1, $2, $3, $4, $5, '${jsonLiteral(config.settings ?? {})}'::jsonb, $6, '${jsonLiteral(config.honeypotStaticTemplate ?? null)}'::jsonb, $7)`,
+    [
+      tenantId,
+      config.upstream,
+      config.mode,
+      config.alertWebhookUrl ?? null,
+      config.customRules ?? null,
+      config.honeypotMode ?? 'dynamic',
+      config.ipBlockTtlSeconds ?? 86400,
+    ],
   );
   return true;
 }
@@ -497,6 +510,7 @@ export type EdgeRouteEndpointHint = {
   method: string;
   path: string;
   documented: boolean;
+  responseShape: Record<string, string>;
 };
 
 export type EdgeRoute = {
@@ -507,26 +521,33 @@ export type EdgeRoute = {
   alertWebhookUrl: string | null;
   customRules: string | null;
   settings: Record<string, unknown>;
+  honeypotMode: string;
+  honeypotStaticTemplate: { status: number; body: string } | null;
   knownEndpoints: EdgeRouteEndpointHint[];
+  blockedIps: string[];
 };
 
 const MAX_KNOWN_ENDPOINTS_PER_TENANT = 200;
+const MAX_BLOCKED_IPS_PER_TENANT = 5000;
 
 /**
  * Active domain -> tenant config mapping the durtwall edge fleet polls to know how to route each
  * Host. Also attaches each tenant's DurtShield-discovered endpoints (`knownEndpoints`), capped per
  * tenant and ordered by observation count - the synthetic honeypot (apps/durtwall/honeypot.go)
- * uses these to shape decoy responses after the tenant's real API instead of a generic fake.
+ * uses these to shape decoy responses after the tenant's real API instead of a generic fake - and
+ * the tenant's currently-active (non-expired) blocked IPs, so every fleet instance rejects a
+ * malicious IP within one poll cycle of any instance reporting it (see the edge heartbeat handler).
  */
 export async function listActiveRoutes(): Promise<EdgeRoute[]> {
   const client = database();
   if (!client) return [];
-  const routes = await client<Omit<EdgeRoute, 'knownEndpoints'>[]>`
+  const routes = await client<Omit<EdgeRoute, 'knownEndpoints' | 'blockedIps'>[]>`
     select d.hostname, d.tenant_id as "tenantId", c.upstream, c.mode,
-      c.alert_webhook_url as "alertWebhookUrl", c.custom_rules as "customRules", c.settings
+      c.alert_webhook_url as "alertWebhookUrl", c.custom_rules as "customRules", c.settings,
+      c.honeypot_mode as "honeypotMode", c.honeypot_static_template as "honeypotStaticTemplate"
     from domains d
     join lateral (
-      select upstream, mode, alert_webhook_url, custom_rules, settings
+      select upstream, mode, alert_webhook_url, custom_rules, settings, honeypot_mode, honeypot_static_template
       from configs
       where tenant_id = d.tenant_id
       order by updated_at desc
@@ -538,7 +559,7 @@ export async function listActiveRoutes(): Promise<EdgeRoute[]> {
 
   const tenantIds = [...new Set(routes.map((route) => route.tenantId))];
   const endpointRows = await client<Array<EdgeRouteEndpointHint & { tenantId: string }>>`
-    select tenant_id as "tenantId", method, path, documented
+    select tenant_id as "tenantId", method, path, documented, response_shape as "responseShape"
     from endpoints
     where tenant_id = any(${tenantIds})
     order by count desc
@@ -547,12 +568,86 @@ export async function listActiveRoutes(): Promise<EdgeRoute[]> {
   for (const row of endpointRows) {
     const list = endpointsByTenant.get(row.tenantId) ?? [];
     if (list.length < MAX_KNOWN_ENDPOINTS_PER_TENANT) {
-      list.push({ method: row.method, path: row.path, documented: row.documented });
+      list.push({ method: row.method, path: row.path, documented: row.documented, responseShape: row.responseShape });
       endpointsByTenant.set(row.tenantId, list);
     }
   }
 
-  return routes.map((route) => ({ ...route, knownEndpoints: endpointsByTenant.get(route.tenantId) ?? [] }));
+  const blockedRows = await client<Array<{ tenantId: string; ip: string }>>`
+    select tenant_id as "tenantId", ip
+    from blocked_ips
+    where tenant_id = any(${tenantIds}) and expires_at > now()
+  `;
+  const blockedByTenant = new Map<string, string[]>();
+  for (const row of blockedRows) {
+    const list = blockedByTenant.get(row.tenantId) ?? [];
+    if (list.length < MAX_BLOCKED_IPS_PER_TENANT) {
+      list.push(row.ip);
+      blockedByTenant.set(row.tenantId, list);
+    }
+  }
+
+  return routes.map((route) => ({
+    ...route,
+    knownEndpoints: endpointsByTenant.get(route.tenantId) ?? [],
+    blockedIps: blockedByTenant.get(route.tenantId) ?? [],
+  }));
+}
+
+/**
+ * Called from the edge heartbeat when a DurtWall instance reports IPs that just hit a honeypot
+ * (apps/durtwall's isScanner()/deception.go). Upserts with a fresh expiry so a repeat offender's
+ * block keeps sliding forward instead of expiring mid-attack. `ttlSeconds` is read server-side
+ * from the tenant's own configs.ip_block_ttl_seconds rather than trusted from the edge, since
+ * DurtWall doesn't need to know the tenant's TTL to report a hit.
+ */
+export async function recordBlockedIp(tenantId: string, ip: string): Promise<void> {
+  const client = database();
+  if (!client) return;
+  await client`
+    insert into blocked_ips (tenant_id, ip, reason, expires_at)
+    select ${tenantId}, ${ip}, 'honeypot',
+      now() + make_interval(secs => coalesce((
+        select ip_block_ttl_seconds from configs where tenant_id = ${tenantId} order by updated_at desc limit 1
+      ), 86400))
+    on conflict (tenant_id, ip) do update set expires_at = excluded.expires_at, reason = excluded.reason
+  `;
+}
+
+export type PersistedBlockedIp = {
+  ip: string;
+  reason: string;
+  expiresAt: string;
+};
+
+export async function listBlockedIps(tenantId: string): Promise<PersistedBlockedIp[]> {
+  const client = database();
+  if (!client) return [];
+  return client<PersistedBlockedIp[]>`
+    select ip, reason, expires_at as "expiresAt"
+    from blocked_ips
+    where tenant_id = ${tenantId} and expires_at > now()
+    order by expires_at desc
+  `;
+}
+
+/**
+ * Records a honeytoken use and reports whether this is the FIRST time this exact honeytoken has
+ * ever fired (vs a replay/repeat hit) - the caller (POST /api/v1/honeytokens/callback) uses this
+ * to alert the tenant only on first use, not on every scrape/replay of the same decoy. Only a
+ * sha256 of the token is stored, never the raw value, even though it's already fake.
+ */
+export async function recordHoneytokenEvent(token: string, tenantId: string): Promise<boolean> {
+  const client = database();
+  if (!client) return true;
+  const tokenHash = createHash('sha256').update(token).digest('hex');
+  const rows = await client<Array<{ isFirst: boolean }>>`
+    insert into honeytoken_events (token_hash, tenant_id)
+    values (${tokenHash}, ${tenantId})
+    on conflict (token_hash) do update set last_seen_at = now(), hit_count = honeytoken_events.hit_count + 1
+    returning (xmax = 0) as "isFirst"
+  `;
+  return rows[0]?.isFirst ?? true;
 }
 
 export type PersistedTenant = {

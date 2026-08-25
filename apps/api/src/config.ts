@@ -13,6 +13,17 @@ export const configSchema = z.object({
   mode: z.enum(['block', 'monitor']),
   alertWebhookUrl: z.string().url().or(z.literal('')).optional(),
   customRules: z.string().max(MAX_CUSTOM_RULES_LENGTH).optional(),
+  // Modo do honeypot sintético (nunca proxy pro upstream real, ver apps/durtwall/honeypot.go):
+  // 'dynamic' fabrica a resposta a partir do schema real dos endpoints descobertos pelo
+  // DurtShield; 'static' usa o template abaixo, escrito à mão pelo admin do tenant.
+  honeypotMode: z.enum(['dynamic', 'static']).optional(),
+  honeypotStaticTemplate: z.object({
+    status: z.number().int().min(100).max(599),
+    body: z.string().max(MAX_CUSTOM_RULES_LENGTH),
+  }).nullable().optional(),
+  // TTL (segundos) de quanto tempo um IP fica bloqueado depois de cair num honeypot antes de
+  // voltar a poder acessar endpoints reais. 5min-30dias.
+  ipBlockTtlSeconds: z.number().int().min(300).max(2_592_000).optional(),
 });
 
 export type WafConfig = z.infer<typeof configSchema>;
@@ -24,4 +35,7 @@ export const DEFAULT_WAF_CONFIG: WafConfig = {
   mode: 'monitor',
   alertWebhookUrl: '',
   customRules: '',
+  honeypotMode: 'dynamic',
+  honeypotStaticTemplate: null,
+  ipBlockTtlSeconds: 86400,
 };

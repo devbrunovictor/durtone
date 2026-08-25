@@ -54,18 +54,28 @@ Cada endpoint retornado inclui método, caminho, frequência, status codes e os 
 
 ## Deception
 
-Scanners (`isScanner`, `deception.go` - paths como `/admin`, `/backup`, `/.env`, `/.git`,
-`/wp-login`, `/phpmyadmin`, `/etc/passwd`) são desviados para um `honeypotStrategy`
-(`honeypot.go`) em vez de chegar no upstream real. Duas implementações:
+Requisições que batem num marcador OWASP Top Ten (`isOWASPProbe`, `deception.go` - `/admin`,
+`/backup`, `/.env`, `/.git`, `/wp-login`, `/phpmyadmin`, `/etc/passwd`, `../` - mapeando pra A01
+Broken Access Control e A05 Security Misconfiguration, ver comentário na função) são desviadas
+para um `honeypotStrategy` (`honeypot.go`) em vez de chegar no upstream real, e o IP de origem é
+marcado como malicioso (ver "Bloqueio de IP" abaixo). Duas implementações de `honeypotStrategy`:
 
 - **`syntheticHoneypot` (padrão, sempre ativo, roda no fleet gerenciado)**: fabrica a resposta no
-  próprio processo, sem container/VM. Usa os endpoints que o DurtShield já descobriu daquele
-  tenant (`tenantRoute.knownEndpoints`, vindo de `endpoints` via a tabela de roteamento) pra
-  responder com o método/formato que um scanner esperaria da API real daquele tenant - por
-  exemplo, um scan em `/admin/users/999999` é respondido no formato de um `/admin/users/{id}`
-  documentado de verdade, se o tenant tiver um. Injeta o mesmo honeytoken (`injectHoneytoken`) que
-  respostas reais usam, então uma credencial "roubada" do honeypot é rastreável igual a uma
-  vazada de verdade.
+  próprio processo, sem container/VM - nunca faz proxy pro upstream real, mesmo pra um tenant já
+  confirmado malicioso. Por tenant (dashboard WAF, aba "Decepção"), tem dois modos:
+  - **`dynamic`** (default): usa os endpoints que o DurtShield já descobriu daquele tenant
+    (`tenantRoute.knownEndpoints`) pra responder com o método/formato esperado, e quando já
+    sampleou o `responseShape` (campo->tipo) de uma resposta real daquele endpoint, preenche esse
+    esqueleto com valores falsos plausíveis (`fabricateFromShape`) em vez do envelope genérico
+    `{id,data}`.
+  - **`static`**: serve um `{status,body}` escrito à mão pelo admin do tenant
+    (`honeypotStaticTemplate`), verbatim.
+  
+  Em ambos os modos, injeta um honeytoken (`injectHoneytoken`) - moldado no formato real que o
+  DurtWall observou em tráfego legítimo daquele tenant (`shapeProfile`, `shape.go`: segmentos,
+  charset, tamanho, prefixo de `Authorization`/`X-Api-Key`/`Cookie`) quando já houver dado
+  observado, ou no formato JWT-falso fixo (`honeytokenValueFor`) caso contrário - então uma
+  credencial "roubada" do honeypot é rastreável e parecida com uma vazada de verdade.
 - **`dockerHoneypotManager` (`honeypot: true` no `config.yaml`, standalone/local apenas)**: sobe
   um container real via Docker SDK e faz proxy pra ele - decoy mais convincente porque é um
   ambiente de fato, mas exige daemon Docker local, que não existe numa Fly Machine compartilhada
@@ -80,3 +90,12 @@ sessão/navegar, não só bater um request isolado). Fica como próximo passo, n
 `stealth` e `honeytokens` (JSON `durtone_honeytoken` injetado em respostas de endpoints permitidos,
 fora do fluxo de honeypot) já são por tenant, lidos de `settings` na tabela de roteamento - ver
 seção acima.
+
+### Bloqueio de IP
+
+Um IP que cai num honeypot é reportado (`pendingBlockedIPs`, `ipblock.go`) no próximo heartbeat
+(~15s), a control plane grava com TTL configurável por tenant (`configs.ip_block_ttl_seconds`,
+default 24h), e toda instância da fleet - incluindo a que reportou - recebe a lista atualizada de
+IPs bloqueados daquele tenant no próximo poll da tabela de roteamento. `ServeHTTP` checa
+`tenantRoute.blockedIPs` logo após resolver a rota, **antes** até do rate limiter, e rejeita com
+403 (`reason: "ip_blocked"`). Janela de propagação fim-a-fim: até ~30s (um heartbeat + um poll).

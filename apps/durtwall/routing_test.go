@@ -26,7 +26,7 @@ func TestApplyRoutingTableBuildsRoutesAndSkipsInvalidEntries(t *testing.T) {
 
 	_, _ = server.applyRoutingTable([]remoteRoute{
 		{Hostname: "app.example.com", TenantID: "tenant-1", Upstream: upstream.URL, Mode: "monitor", Settings: map[string]interface{}{"stealth": true}},
-		{Hostname: "", TenantID: "tenant-2", Upstream: upstream.URL, Mode: "block"},          // missing hostname, skipped
+		{Hostname: "", TenantID: "tenant-2", Upstream: upstream.URL, Mode: "block"},                  // missing hostname, skipped
 		{Hostname: "broken.example.com", TenantID: "tenant-3", Upstream: "not-a-url", Mode: "block"}, // invalid upstream, skipped
 		{Hostname: "unknown-mode.example.com", TenantID: "tenant-4", Upstream: upstream.URL, Mode: "whatever"},
 	})

@@ -19,7 +19,28 @@ test('configSchema rejects an invalid payload', () => {
 });
 
 test('DEFAULT_WAF_CONFIG is a fresh unconfigured state, not shared mutable state', () => {
-  expect(DEFAULT_WAF_CONFIG).toEqual({ upstream: '', mode: 'monitor', alertWebhookUrl: '', customRules: '' });
+  expect(DEFAULT_WAF_CONFIG).toEqual({
+    upstream: '',
+    mode: 'monitor',
+    alertWebhookUrl: '',
+    customRules: '',
+    honeypotMode: 'dynamic',
+    honeypotStaticTemplate: null,
+    ipBlockTtlSeconds: 86400,
+  });
+});
+
+test('configSchema accepts a static honeypot template and a custom IP-block TTL', () => {
+  const parsed = configSchema.parse({
+    upstream: 'http://localhost:3001',
+    mode: 'block',
+    honeypotMode: 'static',
+    honeypotStaticTemplate: { status: 200, body: '{"ok":true}' },
+    ipBlockTtlSeconds: 3600,
+  });
+  expect(parsed.honeypotMode).toBe('static');
+  expect(parsed.honeypotStaticTemplate).toEqual({ status: 200, body: '{"ok":true}' });
+  expect(parsed.ipBlockTtlSeconds).toBe(3600);
 });
 
 test('configSchema allows an empty upstream so custom rules can be saved on their own', () => {

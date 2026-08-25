@@ -59,6 +59,12 @@ export const configs = pgTable('configs', {
   customRulesError: text('custom_rules_error'),
   alertWebhookUrl: text('alert_webhook_url'),
   settings: jsonb('settings').$type<Record<string, unknown>>().default({}).notNull(),
+  // Colunas de primeira classe (nao `settings`) porque `PUT /api/v1/config` nao repassa
+  // `settings` hoje e `configs` e' insert-only (sem upsert) - guardar aqui nesses campos
+  // dedicados evita depender de um caminho que hoje e' efetivamente perdido a cada save.
+  honeypotMode: varchar('honeypot_mode', { length: 16 }).default('dynamic').notNull(),
+  honeypotStaticTemplate: jsonb('honeypot_static_template').$type<{ status: number; body: string } | null>(),
+  ipBlockTtlSeconds: integer('ip_block_ttl_seconds').default(86400).notNull(),
   ...timestamps,
 });
 
@@ -83,10 +89,41 @@ export const endpoints = pgTable('endpoints', {
   statusCodes: jsonb('status_codes').$type<Record<string, number>>().default({}).notNull(),
   documented: boolean('documented').default(false).notNull(),
   shadow: boolean('shadow').default(true).notNull(),
+  // Nomes de campo + tipo observados numa resposta real desse endpoint (ex.:
+  // {"id":"string","email":"string"}), usado pelo honeypot dinamico do DurtWall pra fabricar
+  // respostas falsas com o mesmo formato do endpoint real, sem nunca proxyar pro upstream.
+  responseShape: jsonb('response_shape').$type<Record<string, string>>().default({}).notNull(),
   ...timestamps,
 }, (table) => ({
   tenantMethodPathUnique: uniqueIndex('endpoints_tenant_method_path_unique').on(table.tenantId, table.method, table.path),
 }));
+
+// IPs marcados como malignos por terem caido num honeypot (deception.go/isScanner no DurtWall).
+// TTL configuravel por tenant (configs.ipBlockTtlSeconds) - expira sozinho, sem cron: leituras
+// filtram `expiresAt > now()`, mesmo padrao que `domains where status='active'` ja usa.
+export const blockedIps = pgTable('blocked_ips', {
+  id: uuid('id').defaultRandom().primaryKey(),
+  tenantId: uuid('tenant_id').references(() => tenants.id, { onDelete: 'cascade' }).notNull(),
+  ip: varchar('ip', { length: 64 }).notNull(),
+  reason: varchar('reason', { length: 64 }).default('honeypot').notNull(),
+  expiresAt: timestamp('expires_at', { withTimezone: true }).notNull(),
+  createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+}, (table) => ({
+  tenantIpUnique: uniqueIndex('blocked_ips_tenant_ip_unique').on(table.tenantId, table.ip),
+}));
+
+// Fonte de verdade persistente pra distinguir a primeira vez que um honeytoken e' usado (dispara
+// alerta) de replays subsequentes (so' atualiza o contador) - o array em memoria de
+// apps/api/src/honeytokens.ts nao sobrevive a um redeploy da control plane. tokenHash e' um
+// sha256 do valor do honeytoken, nunca o valor cru (mesmo sendo falso, evita guardar algo com
+// forma de credencial em texto claro).
+export const honeytokenEvents = pgTable('honeytoken_events', {
+  tokenHash: varchar('token_hash', { length: 64 }).primaryKey(),
+  tenantId: uuid('tenant_id').references(() => tenants.id, { onDelete: 'cascade' }).notNull(),
+  firstSeenAt: timestamp('first_seen_at', { withTimezone: true }).defaultNow().notNull(),
+  lastSeenAt: timestamp('last_seen_at', { withTimezone: true }).defaultNow().notNull(),
+  hitCount: integer('hit_count').default(1).notNull(),
+});
 
 export const alerts = pgTable('alerts', {
   id: uuid('id').defaultRandom().primaryKey(),
@@ -279,6 +316,8 @@ export const tenantRelations = relations(tenants, ({ many, one }) => ({
   domains: many(domains),
   subscription: one(subscriptions, { fields: [tenants.id], references: [subscriptions.tenantId] }),
   payments: many(payments),
+  blockedIps: many(blockedIps),
+  honeytokenEvents: many(honeytokenEvents),
 }));
 
 export const subscriptionRelations = relations(subscriptions, ({ one }) => ({
@@ -291,6 +330,14 @@ export const paymentRelations = relations(payments, ({ one }) => ({
 
 export const domainRelations = relations(domains, ({ one }) => ({
   tenant: one(tenants, { fields: [domains.tenantId], references: [tenants.id] }),
+}));
+
+export const blockedIpRelations = relations(blockedIps, ({ one }) => ({
+  tenant: one(tenants, { fields: [blockedIps.tenantId], references: [tenants.id] }),
+}));
+
+export const honeytokenEventRelations = relations(honeytokenEvents, ({ one }) => ({
+  tenant: one(tenants, { fields: [honeytokenEvents.tenantId], references: [tenants.id] }),
 }));
 
 export const userRelations = relations(users, ({ many }) => ({

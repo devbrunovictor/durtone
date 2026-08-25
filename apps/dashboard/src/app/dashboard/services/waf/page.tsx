@@ -4,11 +4,24 @@ import { FormEvent, useState } from "react";
 import { AlertTriangle, Check, Copy, Globe, RefreshCw, Save, Trash2 } from "lucide-react";
 import { apiDelete, apiGet, apiPost, apiPut } from "@/lib/api/client";
 import { useEditableResource } from "@/hooks/use-editable-resource";
+import { usePollingResource } from "@/hooks/use-polling-resource";
+import { useRefreshable } from "@/hooks/use-refreshable";
 import { useDashboardShell } from "@/components/dashboard-shell-context";
 import { CollapsibleForm, EmptyState, HelpCallout, SectionHeading, ServiceBackLink } from "@/components/dashboard-ui";
 
-type Config = { upstream: string; mode: "block" | "monitor"; alertWebhookUrl?: string; customRules?: string; customRulesError?: string | null };
-type Tab = "config" | "domains" | "rules";
+type HoneypotStaticTemplate = { status: number; body: string };
+type Config = {
+  upstream: string;
+  mode: "block" | "monitor";
+  alertWebhookUrl?: string;
+  customRules?: string;
+  customRulesError?: string | null;
+  honeypotMode?: "dynamic" | "static";
+  honeypotStaticTemplate?: HoneypotStaticTemplate | null;
+  ipBlockTtlSeconds?: number;
+};
+type BlockedIp = { ip: string; reason: string; expiresAt: string };
+type Tab = "config" | "domains" | "rules" | "deception";
 
 const EDGE_HOSTNAME = process.env.NEXT_PUBLIC_EDGE_HOSTNAME ?? "edge.durtone.io";
 
@@ -108,6 +121,56 @@ function RulesTab() {
   </>;
 }
 
+function DeceptionTab() {
+  const resource = useEditableResource<Config>({
+    fetcher: () => apiGet<Config>("/api/v1/config"),
+    saver: (value) => apiPut<Config>("/api/v1/config", value),
+  });
+  const { value: config, dirty, status, error, update, discard, save } = resource;
+  const blockedResource = usePollingResource(() => apiGet<{ blockedIps: BlockedIp[] }>("/api/v1/blocked-ips"), { intervalMs: 20000 });
+  useRefreshable(() => void blockedResource.refresh());
+  const blockedIps = blockedResource.data?.blockedIps ?? [];
+
+  if (!config || status === "loading") return <div className="loader-line" />;
+
+  const mode = config.honeypotMode ?? "dynamic";
+  const template = config.honeypotStaticTemplate ?? { status: 200, body: "" };
+
+  function submit(event: FormEvent) {
+    event.preventDefault();
+    void save();
+  }
+
+  return <>
+    <HelpCallout title="Honeypot e bloqueio de IP">
+      Toda requisição desviada pro honeypot (paths típicos de varredura: <code>/admin</code>, <code>/.env</code>, <code>/.git</code> etc.) nunca chega no seu upstream real. Em <strong>Dinâmico</strong> a resposta é fabricada a partir dos endpoints reais que o DurtShield já descobriu; em <strong>Estático</strong> você escreve a resposta na mão. O IP de quem cair no honeypot é marcado como malicioso e bloqueado em requisições reais até o TTL abaixo expirar.
+    </HelpCallout>
+    <form className="panel settings-panel" onSubmit={submit}>
+      <div><span className="field-label">Modo do honeypot</span><div className="segmented">{(["dynamic", "static"] as const).map((value) => <button type="button" key={value} className={mode === value ? "selected" : ""} onClick={() => update({ honeypotMode: value })}>{value === "dynamic" ? "Dinâmico" : "Estático"}</button>)}</div></div>
+      {mode === "static" && <>
+        <label>Status HTTP da resposta<input type="number" min={100} max={599} value={template.status} onChange={(event) => update({ honeypotStaticTemplate: { ...template, status: Number(event.target.value) || 200 } })} /></label>
+        <label>Corpo da resposta (JSON) <span className="optional">opcional</span>
+          <textarea className="code-textarea" rows={8} spellCheck={false} value={template.body} onChange={(event) => update({ honeypotStaticTemplate: { ...template, body: event.target.value } })} placeholder='{"error":"not found"}' />
+        </label>
+      </>}
+      <label>Bloqueio de IP após cair no honeypot (segundos)<input type="number" min={300} max={2592000} value={config.ipBlockTtlSeconds ?? 86400} onChange={(event) => update({ ipBlockTtlSeconds: Number(event.target.value) || 86400 })} /><small className="muted">Padrão: 86400 (24h). Mínimo 5 minutos, máximo 30 dias.</small></label>
+      {error && <div className="notice error"><AlertTriangle size={16} />{error}</div>}
+      <div className="form-actions">
+        <span className="muted">{dirty ? "Alterações não salvas." : "Aplicado ao fleet do DurtWall na próxima sincronização (~15s)."}</span>
+        {dirty && <button className="text-button" type="button" onClick={discard}>Descartar</button>}
+        <button className="primary-button" type="submit" disabled={status === "saving"}><Save size={16} /> {status === "saving" ? "Salvando..." : "Salvar"}</button>
+      </div>
+    </form>
+    <SectionHeading kicker="DECEPÇÃO" title="IPs bloqueados" description="Marcados como malignos por terem caído no honeypot - expiram sozinhos ao fim do TTL." />
+    <div className="resource-list">
+      {blockedResource.loading && !blockedResource.data ? <div className="loader-line" /> : blockedIps.length ? blockedIps.map((entry) => <div className="resource-card" key={entry.ip}>
+        <div><strong>{entry.ip}</strong><small>motivo: {entry.reason}</small></div>
+        <span className="status-tag shadow">expira em {new Date(entry.expiresAt).toLocaleString("pt-BR")}</span>
+      </div>) : <EmptyState label="Nenhum IP bloqueado no momento" />}
+    </div>
+  </>;
+}
+
 function DomainsTab() {
   const { domains, refreshDomains } = useDashboardShell();
   const [hostname, setHostname] = useState("");
@@ -189,8 +252,9 @@ export default function WafServicePage() {
     <div className="segmented" style={{ marginBottom: 24 }}>
       <button type="button" className={tab === "config" ? "selected" : ""} onClick={() => setTab("config")}>Configuração</button>
       <button type="button" className={tab === "rules" ? "selected" : ""} onClick={() => setTab("rules")}>Regras</button>
+      <button type="button" className={tab === "deception" ? "selected" : ""} onClick={() => setTab("deception")}>Decepção</button>
       <button type="button" className={tab === "domains" ? "selected" : ""} onClick={() => setTab("domains")}>Domínios</button>
     </div>
-    {tab === "config" ? <WafConfigTab /> : tab === "rules" ? <RulesTab /> : <DomainsTab />}
+    {tab === "config" ? <WafConfigTab /> : tab === "rules" ? <RulesTab /> : tab === "deception" ? <DeceptionTab /> : <DomainsTab />}
   </div>;
 }

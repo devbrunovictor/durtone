@@ -27,13 +27,43 @@ const honeytokenHeader = "eyJhbGciOiJub25lIn0"
 // honeytokenValueFor builds a per-tenant bait token: the middle "payload" segment is base64url of
 // {"tid":"<tenantID>"}, so a callback (apps/api's POST /api/v1/honeytokens/callback) can decode
 // which tenant's decoy fired and alert the right webhook - a single hardcoded token value could
-// never be traced back to a tenant at all.
+// never be traced back to a tenant at all. This is the fallback shape, used when the tenant's
+// shapeProfile hasn't observed any real traffic yet - see honeytokenValueForRoute.
 func honeytokenValueFor(tenantID string) string {
 	payload := base64.RawURLEncoding.EncodeToString([]byte(fmt.Sprintf(`{"tid":%q}`, tenantID)))
 	return honeytokenHeader + "." + payload + ".invalid"
 }
 
-func isScanner(request *http.Request) bool {
+// honeytokenValueForRoute prefers a bait token shaped like the tenant's own real credentials
+// (route.shapeProfile, built from legitimate traffic - see shape.go) over the fixed generic
+// fake-JWT shape. Falls back to honeytokenValueFor whenever no real shape has been observed yet
+// (fresh tenant, or an instance that just restarted/scaled and hasn't seen traffic - self-heals
+// as it does).
+func honeytokenValueForRoute(route *tenantRoute) string {
+	if route == nil {
+		return honeytokenValueFor("")
+	}
+	if route.shapeProfile != nil {
+		if signature, ok := route.shapeProfile.best(); ok {
+			return generateShapedToken(signature, route.tenantID)
+		}
+	}
+	return honeytokenValueFor(route.tenantID)
+}
+
+// isOWASPProbe is DurtOne's signal for "this request is probing for a vulnerability class from the
+// OWASP Top Ten" - every marker maps to a specific category, not a generic scanner heuristic:
+//   - /admin, /wp-login, /phpmyadmin, /server-status -> A01 Broken Access Control (probing for an
+//     exposed admin surface that shouldn't be reachable)
+//   - /.env, /.git, /backup -> A05 Security Misconfiguration (probing for exposed config/VCS/backup
+//     files that leak secrets or source)
+//   - ../, /etc/passwd -> A01/A03 Path Traversal (probing to escape the intended file scope)
+//
+// A hit routes the request to the honeypot (main.go's ServeHTTP) AND marks the source IP as
+// malicious (pendingBlockedIPs) - this is the one place both of those decisions are made, on
+// purpose, so "sent to the honeypot" and "IP marked malicious based on OWASP Top Ten" never drift
+// out of sync with each other.
+func isOWASPProbe(request *http.Request) bool {
 	value := strings.ToLower(request.URL.Path)
 	markers := []string{"/admin", "/backup", "/.env", "/.git", "/wp-login", "/phpmyadmin", "/server-status", "../", "/etc/passwd"}
 	for _, marker := range markers {
@@ -171,7 +201,7 @@ func waitForHoneypot(ctx context.Context, target string) error {
 	}
 }
 
-func injectHoneytoken(body []byte, contentType, tenantID string) ([]byte, bool) {
+func injectHoneytoken(body []byte, contentType string, route *tenantRoute) ([]byte, bool) {
 	if !strings.Contains(strings.ToLower(contentType), "application/json") {
 		return body, false
 	}
@@ -179,7 +209,7 @@ func injectHoneytoken(body []byte, contentType, tenantID string) ([]byte, bool) 
 	if err := json.Unmarshal(body, &document); err != nil {
 		return body, false
 	}
-	token, _ := json.Marshal(honeytokenValueFor(tenantID))
+	token, _ := json.Marshal(honeytokenValueForRoute(route))
 	document["durtone_honeytoken"] = token
 	result, err := json.Marshal(document)
 	if err != nil {

@@ -17,6 +17,20 @@ type remoteEndpointHint struct {
 	Method     string `json:"method"`
 	Path       string `json:"path"`
 	Documented bool   `json:"documented"`
+	// ResponseShape is field-name -> JSON type observed on a real response from this endpoint
+	// (e.g. {"id":"string","email":"string"}), used by the dynamic honeypot mode to fabricate a
+	// response with the tenant's real field shape instead of a generic {id,data} envelope -
+	// still never proxying to the real upstream. Empty until apps/api's discovery pipeline has
+	// sampled at least one real response for this endpoint.
+	ResponseShape map[string]string `json:"responseShape"`
+}
+
+// honeypotTemplate is an admin-authored fixed decoy response (dashboard "Decepção" tab, static
+// mode) - used verbatim instead of the fabricated dynamic response when the tenant prefers full
+// control over what the honeypot shows.
+type honeypotTemplate struct {
+	Status int    `json:"status"`
+	Body   string `json:"body"`
 }
 
 type remoteRoute struct {
@@ -34,6 +48,15 @@ type remoteRoute struct {
 	// synthetic honeypot (honeypot.go) to mimic the tenant's real API shape instead of a generic
 	// decoy. Populated by apps/api's storage.listActiveRoutes.
 	KnownEndpoints []remoteEndpointHint `json:"knownEndpoints"`
+	// HoneypotMode is "dynamic" (fabricate from KnownEndpoints' ResponseShape, default) or
+	// "static" (use HoneypotStaticTemplate verbatim) - tenant-configurable, dashboard WAF
+	// "Decepção" tab. Distinct from the fleet-wide "synthetic"/"docker" honeypotMode reported in
+	// the heartbeat, which is about HOW the honeypot runs, not what it fabricates.
+	HoneypotMode           string            `json:"honeypotMode"`
+	HoneypotStaticTemplate *honeypotTemplate `json:"honeypotStaticTemplate"`
+	// BlockedIPs are this tenant's currently-active (non-expired) malicious IPs - see
+	// tenantRoute.blockedIPs in main.go and apps/api's blocked_ips/recordBlockedIp.
+	BlockedIPs []string `json:"blockedIps"`
 }
 
 type routingTableResponse struct {
@@ -94,6 +117,11 @@ type heartbeatPayload struct {
 	HoneypotMode    string            `json:"honeypotMode"`
 	HoneypotHealthy bool              `json:"honeypotHealthy"`
 	RuleErrors      map[string]string `json:"ruleErrors,omitempty"`
+	// BlockedIPs are IPs this instance saw hit a honeypot since the last heartbeat, keyed by
+	// tenant ID - see pendingBlockedIPs (ipblock.go). The control plane persists them with that
+	// tenant's TTL; every fleet instance (this one included) receives the full active list back
+	// on its next routing-table poll via remoteRoute.BlockedIPs.
+	BlockedIPs map[string][]string `json:"blockedIps,omitempty"`
 }
 
 // sendHeartbeat piggybacks on the same 15s cycle as the routing table poll - one fewer timer, and
@@ -107,6 +135,7 @@ func (server *proxyServer) sendHeartbeat(ctx context.Context, client *http.Clien
 		HoneypotMode:    server.honeypotMode,
 		HoneypotHealthy: server.honeypot.Healthy(ctx),
 		RuleErrors:      ruleErrors,
+		BlockedIPs:      server.pendingBlockedIPs.drain(),
 	})
 	if err != nil {
 		return
@@ -152,7 +181,15 @@ func (server *proxyServer) applyRoutingTable(remoteRoutes []remoteRoute) (int, m
 		}
 		knownEndpoints := make([]knownEndpoint, 0, len(remote.KnownEndpoints))
 		for _, hint := range remote.KnownEndpoints {
-			knownEndpoints = append(knownEndpoints, knownEndpoint{method: hint.Method, path: hint.Path, documented: hint.Documented})
+			knownEndpoints = append(knownEndpoints, knownEndpoint{method: hint.Method, path: hint.Path, documented: hint.Documented, responseShape: hint.ResponseShape})
+		}
+		blockedIPs := make(map[string]struct{}, len(remote.BlockedIPs))
+		for _, ip := range remote.BlockedIPs {
+			blockedIPs[ip] = struct{}{}
+		}
+		honeypotMode := remote.HoneypotMode
+		if honeypotMode != "static" {
+			honeypotMode = "dynamic"
 		}
 		// Custom rules only ever ADD a per-tenant engine on top of the shared base one - a
 		// compile failure falls back to the base engine (the tenant keeps the baseline
@@ -168,15 +205,21 @@ func (server *proxyServer) applyRoutingTable(remoteRoutes []remoteRoute) (int, m
 			}
 		}
 		table[remote.Hostname] = &tenantRoute{
-			tenantID:        remote.TenantID,
-			mode:            mode,
-			upstream:        remote.Upstream,
-			alertWebhookURL: remote.AlertWebhookURL,
-			stealth:         boolSetting(remote.Settings, "stealth"),
-			honeytokens:     boolSetting(remote.Settings, "honeytokens"),
-			proxy:           httputil.NewSingleHostReverseProxy(parsed),
-			knownEndpoints:  knownEndpoints,
-			waf:             waf,
+			tenantID:               remote.TenantID,
+			mode:                   mode,
+			upstream:               remote.Upstream,
+			alertWebhookURL:        remote.AlertWebhookURL,
+			stealth:                boolSetting(remote.Settings, "stealth"),
+			honeytokens:            boolSetting(remote.Settings, "honeytokens"),
+			proxy:                  httputil.NewSingleHostReverseProxy(parsed),
+			knownEndpoints:         knownEndpoints,
+			waf:                    waf,
+			honeypotMode:           honeypotMode,
+			honeypotStaticTemplate: remote.HoneypotStaticTemplate,
+			blockedIPs:             blockedIPs,
+			// shapeProfileFor returns the SAME persistent object across routing-table rebuilds
+			// (keyed by tenant ID on proxyServer, not stored in the table itself) - see shape.go.
+			shapeProfile: server.shapeProfileFor(remote.TenantID),
 		}
 	}
 	server.routes.Store(&table)

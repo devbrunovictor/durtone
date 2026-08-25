@@ -11,6 +11,7 @@ import (
 	"net/http/httputil"
 	"os"
 	"strconv"
+	"sync"
 	"sync/atomic"
 	"time"
 )
@@ -88,20 +89,44 @@ type tenantRoute struct {
 	// waf is this tenant's compiled engine: the shared base engine for tenants with no custom
 	// rules, or a per-tenant one (see wafCache) stacking their SecLang rules on top of it.
 	waf *wafEngine
+	// honeypotMode/honeypotStaticTemplate control what the synthetic honeypot fabricates for this
+	// tenant (honeypot.go) - "dynamic" (default, built from knownEndpoints' response shape) or
+	// "static" (honeypotStaticTemplate verbatim).
+	honeypotMode           string
+	honeypotStaticTemplate *honeypotTemplate
+	// blockedIPs are this tenant's currently-active malicious IPs (hit a honeypot, TTL not yet
+	// expired) - checked in ServeHTTP before the rate limiter even runs. See ipblock.go/routing.go.
+	blockedIPs map[string]struct{}
+	// shapeProfile is the SAME persistent object across every routing-table rebuild (fetched by
+	// tenant ID from proxyServer.shapeProfileFor, not stored per-poll) - see shape.go.
+	shapeProfile *shapeProfile
 }
 
 type routingTable map[string]*tenantRoute
 
 type proxyServer struct {
-	config       Config
-	routes       atomic.Pointer[routingTable]
-	limiter      *tokenBucketLimiter
-	waf          *wafEngine
-	wafCache     *wafCache
-	logger       *requestLogger
-	honeypot     honeypotStrategy
-	honeypotMode string
-	stopPoll     context.CancelFunc
+	config            Config
+	routes            atomic.Pointer[routingTable]
+	limiter           *tokenBucketLimiter
+	waf               *wafEngine
+	wafCache          *wafCache
+	logger            *requestLogger
+	honeypot          honeypotStrategy
+	honeypotMode      string
+	stopPoll          context.CancelFunc
+	pendingBlockedIPs *pendingBlockedIPs
+	// shapeProfiles holds one *shapeProfile per tenant ID, surviving across routing-table
+	// rebuilds (unlike tenantRoute, which is rebuilt from scratch every poll) - see shape.go and
+	// shapeProfileFor.
+	shapeProfiles sync.Map
+}
+
+// shapeProfileFor returns the persistent shapeProfile for a tenant, creating one on first use.
+// Called from applyRoutingTable (routing.go) on every poll so the SAME object is threaded into
+// each rebuilt tenantRoute rather than losing observation history every 15s.
+func (server *proxyServer) shapeProfileFor(tenantID string) *shapeProfile {
+	value, _ := server.shapeProfiles.LoadOrStore(tenantID, &shapeProfile{})
+	return value.(*shapeProfile)
 }
 
 func (server *proxyServer) close() {
@@ -135,7 +160,7 @@ func newServer(config Config) (*proxyServer, error) {
 		honeypot = docker
 		honeypotMode = "docker"
 	}
-	server := &proxyServer{config: config, limiter: newTokenBucketLimiter(config.RateLimit, config.RateBurst), waf: waf, wafCache: newWAFCache(), logger: logger, honeypot: honeypot, honeypotMode: honeypotMode}
+	server := &proxyServer{config: config, limiter: newTokenBucketLimiter(config.RateLimit, config.RateBurst), waf: waf, wafCache: newWAFCache(), logger: logger, honeypot: honeypot, honeypotMode: honeypotMode, pendingBlockedIPs: newPendingBlockedIPs()}
 	empty := routingTable{}
 	server.routes.Store(&empty)
 	server.startRoutingPoll()
@@ -160,6 +185,24 @@ func (server *proxyServer) resolveRoute(host string) *tenantRoute {
 	return route
 }
 
+// observeRequestShape updates the tenant's shapeProfile from headers a real, legitimate request
+// happens to carry - see shape.go for why only derived metadata (never the header value itself)
+// ends up stored.
+func (server *proxyServer) observeRequestShape(route *tenantRoute, request *http.Request) {
+	if route == nil || route.shapeProfile == nil {
+		return
+	}
+	if auth := request.Header.Get("Authorization"); auth != "" {
+		route.shapeProfile.observe(shapeKindAuthorization, auth)
+	}
+	if apiKey := request.Header.Get("X-Api-Key"); apiKey != "" {
+		route.shapeProfile.observe(shapeKindApiKey, apiKey)
+	}
+	if cookie := request.Header.Get("Cookie"); cookie != "" {
+		route.shapeProfile.observe(shapeKindCookie, cookie)
+	}
+}
+
 func (server *proxyServer) ServeHTTP(writer http.ResponseWriter, request *http.Request) {
 	started := time.Now()
 	route := server.resolveRoute(request.Host)
@@ -168,12 +211,24 @@ func (server *proxyServer) ServeHTTP(writer http.ResponseWriter, request *http.R
 		writeJSONError(writer, http.StatusNotFound, "domain not configured")
 		return
 	}
-	if !server.limiter.allow(clientKey(request), started) {
+	clientIP := clientKey(request)
+	if _, blocked := route.blockedIPs[clientIP]; blocked {
+		// Checked before the rate limiter on purpose: an already-confirmed-malicious IP
+		// shouldn't spend a token-bucket slot it'll never get to use anyway.
+		server.logger.request(route.tenantID, request, http.StatusForbidden, elapsedMilliseconds(started), true, "ip_blocked")
+		writeJSONError(writer, http.StatusForbidden, "blocked")
+		return
+	}
+	if !server.limiter.allow(clientIP, started) {
 		server.logger.request(route.tenantID, request, http.StatusTooManyRequests, elapsedMilliseconds(started), true, "rate_limit")
 		writeJSONError(writer, http.StatusTooManyRequests, "rate limit exceeded")
 		return
 	}
-	if isScanner(request) {
+	// isOWASPProbe() is DurtOne's OWASP-Top-Ten-flavored probe signal (admin/config/VCS exposure,
+	// path traversal - A01/A05) - a hit here is also what marks the source IP as malicious, via
+	// pendingBlockedIPs, so it gets rejected on any subsequent request to a real endpoint too.
+	if isOWASPProbe(request) {
+		server.pendingBlockedIPs.report(route.tenantID, clientIP)
 		status, err := server.honeypot.Respond(context.Background(), route, request, writer)
 		if err != nil {
 			server.logger.request(route.tenantID, request, http.StatusServiceUnavailable, elapsedMilliseconds(started), true, "honeypot_error")
@@ -203,10 +258,14 @@ func (server *proxyServer) ServeHTTP(writer http.ResponseWriter, request *http.R
 		writeJSONError(writer, status, "request blocked by DurtWall")
 		return
 	}
+	// Only observed on this legit-passthrough path (WAF already passed, not honeypot, not
+	// blocked) - never from honeypot or rejected traffic, so a shape profile only ever reflects
+	// what real, allowed requests actually look like. See shape.go.
+	server.observeRequestShape(route, request)
 	if route.honeytokens {
 		buffer := newBufferedResponseWriter()
 		route.proxy.ServeHTTP(buffer, request)
-		body, injected := injectHoneytoken(buffer.body, buffer.header.Get("Content-Type"), route.tenantID)
+		body, injected := injectHoneytoken(buffer.body, buffer.header.Get("Content-Type"), route)
 		if injected {
 			buffer.body = body
 			buffer.header.Set("Content-Length", strconv.Itoa(len(body)))

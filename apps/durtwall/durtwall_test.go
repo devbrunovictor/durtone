@@ -133,25 +133,27 @@ func TestDurtWallProxiesSafeRequest(t *testing.T) {
 	}
 }
 
-func TestScannerDetection(t *testing.T) {
+func TestOWASPProbeDetection(t *testing.T) {
 	request := httptest.NewRequest(http.MethodGet, "http://durtwall.local/admin/backup", nil)
-	if !isScanner(request) {
-		t.Fatal("expected scanner path to be detected")
+	if !isOWASPProbe(request) {
+		t.Fatal("expected an OWASP-probe path (A01 admin-surface exposure) to be detected")
 	}
 }
 
 func TestHoneytokenInjection(t *testing.T) {
-	body, injected := injectHoneytoken([]byte(`{"ok":true}`), "application/json", "tenant-1")
+	route := &tenantRoute{tenantID: "tenant-1"}
+	body, injected := injectHoneytoken([]byte(`{"ok":true}`), "application/json", route)
 	if !injected || !strings.Contains(string(body), "durtone_honeytoken") {
 		t.Fatalf("expected honeytoken in response: %s", body)
 	}
-	if _, injected := injectHoneytoken([]byte(`plain`), "text/plain", "tenant-1"); injected {
+	if _, injected := injectHoneytoken([]byte(`plain`), "text/plain", route); injected {
 		t.Fatal("did not expect injection for non-JSON response")
 	}
 }
 
 func TestHoneytokenEncodesTenantForCallbackTracing(t *testing.T) {
-	body, injected := injectHoneytoken([]byte(`{"ok":true}`), "application/json", "tenant-42")
+	route := &tenantRoute{tenantID: "tenant-42"}
+	body, injected := injectHoneytoken([]byte(`{"ok":true}`), "application/json", route)
 	if !injected {
 		t.Fatalf("expected injection: %s", body)
 	}
