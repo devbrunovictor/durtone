@@ -63,11 +63,39 @@ func honeytokenValueForRoute(route *tenantRoute) string {
 // malicious (pendingBlockedIPs) - this is the one place both of those decisions are made, on
 // purpose, so "sent to the honeypot" and "IP marked malicious based on OWASP Top Ten" never drift
 // out of sync with each other.
+// Markers split into two groups after a real false positive found testing against OWASP Juice
+// Shop: a probe for a traditional exposed admin panel always sits at the WEB ROOT (/admin,
+// /wp-login, /phpmyadmin, /server-status, /backup), but a modern REST API commonly nests an
+// "admin" NAMESPACE deep in its own path (Juice Shop's own `/rest/admin/application-configuration`,
+// called on every page load) - a raw substring match flagged that as a probe and, worse, marked
+// the requester's IP as malicious for it. Restricting these markers to the path's first segment
+// fixes that without an app-specific allowlist, which wouldn't generalize across DurtWall's many
+// tenants, each with an unrelated URL structure.
+var topLevelProbeMarkers = []string{"/admin", "/backup", "/wp-login", "/phpmyadmin", "/server-status"}
+
+// Dotfile markers stay a match anywhere in the path - a legitimate REST resource is never
+// literally named ".env" or ".git" at any nesting depth, unlike "admin" (a common namespace word).
+var anywhereProbeMarkers = []string{"/.env", "/.git"}
+
+// Traversal markers are attack techniques, not namespace words, so nesting depth doesn't matter -
+// plain substring checks are fine and intentionally don't need to distinguish nesting depth.
+var traversalProbeMarkers = []string{"../", "/etc/passwd"}
+
 func isOWASPProbe(request *http.Request) bool {
-	value := strings.ToLower(request.URL.Path)
-	markers := []string{"/admin", "/backup", "/.env", "/.git", "/wp-login", "/phpmyadmin", "/server-status", "../", "/etc/passwd"}
-	for _, marker := range markers {
-		if strings.Contains(value, marker) {
+	path := strings.ToLower(request.URL.Path)
+
+	for _, marker := range topLevelProbeMarkers {
+		if path == marker || strings.HasPrefix(path, marker+"/") {
+			return true
+		}
+	}
+	for _, marker := range anywhereProbeMarkers {
+		if strings.Contains(path, marker) {
+			return true
+		}
+	}
+	for _, marker := range traversalProbeMarkers {
+		if strings.Contains(path, marker) {
 			return true
 		}
 	}

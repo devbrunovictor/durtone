@@ -14,6 +14,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/corazawaf/coraza/v3/types"
 )
 
 func main() {
@@ -254,7 +256,7 @@ func (server *proxyServer) ServeHTTP(writer http.ResponseWriter, request *http.R
 			writer.WriteHeader(http.StatusOK)
 			return
 		}
-		server.logger.request(route.tenantID, request, status, elapsedMilliseconds(started), true, "waf")
+		server.logger.request(route.tenantID, request, status, elapsedMilliseconds(started), true, fmt.Sprintf("waf:rule_%d", interruption.RuleID))
 		writeJSONError(writer, status, "request blocked by DurtWall")
 		return
 	}
@@ -280,9 +282,13 @@ func (server *proxyServer) ServeHTTP(writer http.ResponseWriter, request *http.R
 }
 
 func elapsedMilliseconds(started time.Time) int { return int(time.Since(started) / time.Millisecond) }
-func reasonFor(interruption interface{}) string {
+
+// reasonFor includes the matched Coraza rule ID (when there was a match) so a WAF hit is
+// self-diagnosing from the request log alone - e.g. investigating a false positive no longer
+// requires reproducing the request against a live Coraza instance just to find which rule fired.
+func reasonFor(interruption *types.Interruption) string {
 	if interruption != nil {
-		return "waf_monitor"
+		return fmt.Sprintf("waf_monitor:rule_%d", interruption.RuleID)
 	}
 	return ""
 }

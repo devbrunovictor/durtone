@@ -63,6 +63,36 @@ func TestOWASPProbeMarksIPAndSubsequentRealRequestIsBlocked(t *testing.T) {
 	}
 }
 
+// TestUpstreamProxyRewritesHostHeader guards against a real bug found in this session: a request
+// that comes in for one hostname (a tunnel domain, a CNAME'd domain) but is proxied to an upstream
+// that validates the Host header (a CDN edge, for instance) needs the OUTBOUND Host rewritten to
+// the upstream's own host - httputil.NewSingleHostReverseProxy's default Director leaves the
+// original inbound Host untouched, which some CDN edges silently hang on instead of erroring.
+func TestUpstreamProxyRewritesHostHeader(t *testing.T) {
+	var receivedHost string
+	upstream := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		receivedHost = request.Host
+		writer.WriteHeader(http.StatusOK)
+	}))
+	defer upstream.Close()
+
+	server, err := newServer(defaultConfig())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer server.close()
+	seedRoute(t, server, "tunnel.example.com", "tenant-1", upstream.URL, "monitor", false, false)
+
+	request := httptest.NewRequest(http.MethodGet, "http://tunnel.example.com/", nil)
+	response := httptest.NewRecorder()
+	server.ServeHTTP(response, request)
+
+	upstreamHost := strings.TrimPrefix(strings.TrimPrefix(upstream.URL, "http://"), "https://")
+	if receivedHost != upstreamHost {
+		t.Fatalf("expected the upstream to receive its own Host (%q), got %q - the inbound tunnel Host leaked through", upstreamHost, receivedHost)
+	}
+}
+
 func TestShapeProfileClassifiesAndGeneratesMatchingToken(t *testing.T) {
 	profile := &shapeProfile{}
 	profile.observe(shapeKindAuthorization, "Bearer sk_live_abcdEFGH12345678")

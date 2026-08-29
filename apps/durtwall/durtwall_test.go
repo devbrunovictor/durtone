@@ -6,7 +6,6 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
-	"net/http/httputil"
 	"net/url"
 	"strings"
 	"testing"
@@ -27,7 +26,7 @@ func seedRoute(t *testing.T, server *proxyServer, hostname, tenantID, upstreamUR
 			upstream:    upstreamURL,
 			stealth:     stealth,
 			honeytokens: honeytokens,
-			proxy:       httputil.NewSingleHostReverseProxy(parsed),
+			proxy:       newUpstreamProxy(parsed),
 			waf:         server.waf,
 		},
 	}
@@ -78,8 +77,8 @@ func TestMultiTenantHostRouting(t *testing.T) {
 	parsedA, _ := url.Parse(upstreamA.URL)
 	parsedB, _ := url.Parse(upstreamB.URL)
 	server.routes.Store(&routingTable{
-		"a.test": {tenantID: "tenant-a", mode: "monitor", upstream: upstreamA.URL, proxy: httputil.NewSingleHostReverseProxy(parsedA), waf: server.waf},
-		"b.test": {tenantID: "tenant-b", mode: "monitor", upstream: upstreamB.URL, proxy: httputil.NewSingleHostReverseProxy(parsedB), waf: server.waf},
+		"a.test": {tenantID: "tenant-a", mode: "monitor", upstream: upstreamA.URL, proxy: newUpstreamProxy(parsedA), waf: server.waf},
+		"b.test": {tenantID: "tenant-b", mode: "monitor", upstream: upstreamB.URL, proxy: newUpstreamProxy(parsedB), waf: server.waf},
 	})
 
 	responseA := httptest.NewRecorder()
@@ -136,7 +135,20 @@ func TestDurtWallProxiesSafeRequest(t *testing.T) {
 func TestOWASPProbeDetection(t *testing.T) {
 	request := httptest.NewRequest(http.MethodGet, "http://durtwall.local/admin/backup", nil)
 	if !isOWASPProbe(request) {
-		t.Fatal("expected an OWASP-probe path (A01 admin-surface exposure) to be detected")
+		t.Fatal("expected a top-level admin-surface path (A01) to be detected")
+	}
+}
+
+// TestOWASPProbeIgnoresNestedAdminNamespace guards against a real false positive found testing
+// against OWASP Juice Shop: its own legitimate startup call to /rest/admin/application-configuration
+// was flagged as an admin-panel probe by a raw substring match, sending real app traffic to the
+// honeypot and marking the requester's IP as malicious for simply loading the page.
+func TestOWASPProbeIgnoresNestedAdminNamespace(t *testing.T) {
+	for _, path := range []string{"/rest/admin/application-configuration", "/rest/admin/application-version", "/api/v1/admin/settings"} {
+		request := httptest.NewRequest(http.MethodGet, "http://durtwall.local"+path, nil)
+		if isOWASPProbe(request) {
+			t.Fatalf("expected a nested /admin namespace (%s) NOT to be flagged as a probe", path)
+		}
 	}
 }
 

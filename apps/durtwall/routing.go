@@ -211,7 +211,7 @@ func (server *proxyServer) applyRoutingTable(remoteRoutes []remoteRoute) (int, m
 			alertWebhookURL:        remote.AlertWebhookURL,
 			stealth:                boolSetting(remote.Settings, "stealth"),
 			honeytokens:            boolSetting(remote.Settings, "honeytokens"),
-			proxy:                  httputil.NewSingleHostReverseProxy(parsed),
+			proxy:                  newUpstreamProxy(parsed),
 			knownEndpoints:         knownEndpoints,
 			waf:                    waf,
 			honeypotMode:           honeypotMode,
@@ -225,6 +225,24 @@ func (server *proxyServer) applyRoutingTable(remoteRoutes []remoteRoute) (int, m
 	server.routes.Store(&table)
 	log.Printf("durtwall: applied routing table (%d routes)", len(table))
 	return len(table), ruleErrors
+}
+
+// newUpstreamProxy builds a reverse proxy to target that rewrites the outbound Host header to
+// match the upstream itself, instead of httputil.NewSingleHostReverseProxy's default of silently
+// forwarding whatever Host the client sent. Without this, a request that comes in for one hostname
+// (e.g. a tunnel or a CNAME'd domain) but is proxied to an upstream that validates Host (a
+// CDN/virtual-hosting edge, for instance) gets a Host it doesn't recognize - some such edges error
+// cleanly, others (observed with Hostinger's "hcdn") silently hang the connection instead. Rewriting
+// Host to the upstream's own host is what a normal reverse proxy (nginx's $proxy_host, for example)
+// does by default, and is the right behavior for the common case of one tenant, one upstream.
+func newUpstreamProxy(target *url.URL) *httputil.ReverseProxy {
+	proxy := httputil.NewSingleHostReverseProxy(target)
+	defaultDirector := proxy.Director
+	proxy.Director = func(request *http.Request) {
+		defaultDirector(request)
+		request.Host = target.Host
+	}
+	return proxy
 }
 
 func boolSetting(settings map[string]interface{}, key string) bool {
