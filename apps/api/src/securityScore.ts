@@ -2,6 +2,8 @@ export type SecurityScoreInput = {
   waf: {
     totalRequests: number;
     blockedRequests: number;
+    errorRequests: number;
+    mode: string;
   };
   cspm: {
     postureScore: number;
@@ -34,9 +36,16 @@ function bounded(value: number) {
 }
 
 export function calculateSecurityScore(input: SecurityScoreInput): SecurityScore {
-  const waf = input.waf.totalRequests === 0
-    ? 100
-    : bounded((input.waf.blockedRequests / input.waf.totalRequests) * 100);
+  // NOT "% of traffic blocked" - that would score a WAF WORSE the more legitimate traffic it
+  // correctly lets through, and BETTER the more it blocks (even wrongly). A healthy deployment
+  // blocks only a small minority of real-world traffic; the block count is a function of how much
+  // an attacker happens to be probing you, not of how good the WAF is. What actually reflects
+  // efficacy: is it actively enforcing (mode 'block', not just 'monitor', which observes but never
+  // stops anything), and is Coraza inspection itself failing on requests ('waf_error' reason)? A
+  // WAF that's enforcing and inspecting without errors is doing its job regardless of block volume.
+  const wafErrorRate = input.waf.totalRequests === 0 ? 0 : input.waf.errorRequests / input.waf.totalRequests;
+  const wafBaseline = input.waf.mode === 'block' ? 100 : 50;
+  const waf = input.waf.totalRequests === 0 ? 100 : bounded(wafBaseline * (1 - wafErrorRate));
   const cspm = bounded(input.cspm.postureScore);
   const identityRiskRate = input.itdr.totalIdentities === 0
     ? 0

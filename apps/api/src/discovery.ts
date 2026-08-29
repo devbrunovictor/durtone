@@ -116,6 +116,11 @@ export function getDiscoveryStats() {
   return {
     totalRequests: requestLogs.length,
     blockedRequests: requestLogs.filter((log) => log.blocked).length,
+    errorRequests: requestLogs.filter((log) => log.reason === 'waf_error').length,
+    // No per-tenant config in this in-memory, no-Postgres fallback (local dev without
+    // DATABASE_URL only) - 'block' is the only mode that ever actually enforces, so it's the
+    // more honest default than silently assuming the weaker 'monitor' posture.
+    mode: 'block',
     discoveredEndpoints: endpointStore.size,
     shadowApis: [...endpointStore.values()].filter((endpoint) => endpoint.shadow).length,
   };

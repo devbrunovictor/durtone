@@ -212,17 +212,21 @@ export async function listPersistedLogs(tenantId: string): Promise<PersistedRequ
 export async function getPersistedDiscoveryStats(tenantId: string) {
   const client = database();
   if (!client) return undefined;
-  const [requestStats] = await client<{ totalRequests: number; blockedRequests: number }[]>`
-    select count(*)::int as "totalRequests", count(*) filter (where blocked)::int as "blockedRequests"
+  const [requestStats] = await client<{ totalRequests: number; blockedRequests: number; errorRequests: number }[]>`
+    select count(*)::int as "totalRequests", count(*) filter (where blocked)::int as "blockedRequests",
+      count(*) filter (where reason = 'waf_error')::int as "errorRequests"
     from logs where tenant_id = ${tenantId}
   `;
   const [endpointStats] = await client<{ discoveredEndpoints: number; shadowApis: number }[]>`
     select count(*)::int as "discoveredEndpoints", count(*) filter (where shadow)::int as "shadowApis"
     from endpoints where tenant_id = ${tenantId}
   `;
+  const config = await getPersistedConfig(tenantId);
   return {
     totalRequests: requestStats?.totalRequests ?? 0,
     blockedRequests: requestStats?.blockedRequests ?? 0,
+    errorRequests: requestStats?.errorRequests ?? 0,
+    mode: config?.mode ?? 'monitor',
     discoveredEndpoints: endpointStats?.discoveredEndpoints ?? 0,
     shadowApis: endpointStats?.shadowApis ?? 0,
   };
