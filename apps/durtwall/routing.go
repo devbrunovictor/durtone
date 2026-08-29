@@ -57,6 +57,10 @@ type remoteRoute struct {
 	// BlockedIPs are this tenant's currently-active (non-expired) malicious IPs - see
 	// tenantRoute.blockedIPs in main.go and apps/api's blocked_ips/recordBlockedIp.
 	BlockedIPs []string `json:"blockedIps"`
+	// ProbeWhitelist is the tenant's own escape hatch for a legitimate path that happens to match
+	// an isOWASPProbe marker (dashboard WAF "Decepção" tab, configs.probe_whitelist) - each entry
+	// a path or a path prefix ending in "*". Checked before any marker in isOWASPProbe.
+	ProbeWhitelist []string `json:"probeWhitelist"`
 }
 
 type routingTableResponse struct {
@@ -217,6 +221,7 @@ func (server *proxyServer) applyRoutingTable(remoteRoutes []remoteRoute) (int, m
 			honeypotMode:           honeypotMode,
 			honeypotStaticTemplate: remote.HoneypotStaticTemplate,
 			blockedIPs:             blockedIPs,
+			probeWhitelist:         remote.ProbeWhitelist,
 			// shapeProfileFor returns the SAME persistent object across routing-table rebuilds
 			// (keyed by tenant ID on proxyServer, not stored in the table itself) - see shape.go.
 			shapeProfile: server.shapeProfileFor(remote.TenantID),

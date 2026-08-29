@@ -27,7 +27,17 @@ test('DEFAULT_WAF_CONFIG is a fresh unconfigured state, not shared mutable state
     honeypotMode: 'dynamic',
     honeypotStaticTemplate: null,
     ipBlockTtlSeconds: 86400,
+    probeWhitelist: '',
   });
+});
+
+test('configSchema accepts a probe whitelist', () => {
+  const parsed = configSchema.parse({
+    upstream: 'http://localhost:3001',
+    mode: 'block',
+    probeWhitelist: '/admin/health\n/admin/status*',
+  });
+  expect(parsed.probeWhitelist).toBe('/admin/health\n/admin/status*');
 });
 
 test('configSchema accepts a static honeypot template and a custom IP-block TTL', () => {

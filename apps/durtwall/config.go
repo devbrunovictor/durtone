@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 
 	"gopkg.in/yaml.v3"
 )
@@ -25,6 +26,31 @@ type Config struct {
 	HoneypotPort    int    `yaml:"honeypot_port"`
 	ControlPlaneURL string `yaml:"control_plane_url"`
 	FleetToken      string `yaml:"fleet_token"`
+	// ExcludePaths are process-wide (not per-tenant) path patterns skipped entirely by Coraza WAF
+	// inspection - a trailing "*" matches any suffix (e.g. "/socket.io/*"), otherwise it's an exact
+	// path match. For protocol-level traffic (WebSocket/long-polling handshakes) that legitimate
+	// CRS rules sometimes flag as anomalous - not a substitute for a real per-tenant WAF policy,
+	// just an escape hatch for known-noisy paths at the operator's own risk.
+	ExcludePaths []string `yaml:"exclude_paths"`
+}
+
+// matchesPathPattern reports whether path matches pattern - a trailing "*" matches any suffix
+// (e.g. "/socket.io/*" matches "/socket.io/" and everything under it), otherwise it's an exact
+// match. Shared by Config.ExcludePaths (process-wide) and a tenant's probe whitelist (per-tenant).
+func matchesPathPattern(path, pattern string) bool {
+	if strings.HasSuffix(pattern, "*") {
+		return strings.HasPrefix(path, strings.TrimSuffix(pattern, "*"))
+	}
+	return path == pattern
+}
+
+func matchesAnyPathPattern(path string, patterns []string) bool {
+	for _, pattern := range patterns {
+		if pattern != "" && matchesPathPattern(path, pattern) {
+			return true
+		}
+	}
+	return false
 }
 
 func defaultConfig() Config {

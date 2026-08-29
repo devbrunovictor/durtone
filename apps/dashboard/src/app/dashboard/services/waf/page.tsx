@@ -19,6 +19,7 @@ type Config = {
   honeypotMode?: "dynamic" | "static";
   honeypotStaticTemplate?: HoneypotStaticTemplate | null;
   ipBlockTtlSeconds?: number;
+  probeWhitelist?: string;
 };
 type BlockedIp = { ip: string; reason: string; expiresAt: string };
 type Tab = "config" | "domains" | "rules" | "deception";
@@ -154,6 +155,10 @@ function DeceptionTab() {
         </label>
       </>}
       <label>Bloqueio de IP após cair no honeypot (segundos)<input type="number" min={300} max={2592000} value={config.ipBlockTtlSeconds ?? 86400} onChange={(event) => update({ ipBlockTtlSeconds: Number(event.target.value) || 86400 })} /><small className="muted">Padrão: 86400 (24h). Mínimo 5 minutos, máximo 30 dias.</small></label>
+      <label>Paths liberados (whitelist) <span className="optional">opcional</span>
+        <textarea className="code-textarea" rows={6} spellCheck={false} value={config.probeWhitelist ?? ""} onChange={(event) => update({ probeWhitelist: event.target.value })} placeholder={"/admin/health\n/admin/status*"} />
+        <small className="muted">Um path por linha. Use pra liberar uma rota legítima da sua aplicação que bateria num marcador de varredura (ex.: um <code>/admin</code> de verdade). Termine com <code>*</code> pra liberar tudo abaixo daquele prefixo.</small>
+      </label>
       {error && <div className="notice error"><AlertTriangle size={16} />{error}</div>}
       <div className="form-actions">
         <span className="muted">{dirty ? "Alterações não salvas." : "Aplicado ao fleet do DurtWall na próxima sincronização (~15s)."}</span>

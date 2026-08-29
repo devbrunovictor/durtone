@@ -134,7 +134,7 @@ func TestDurtWallProxiesSafeRequest(t *testing.T) {
 
 func TestOWASPProbeDetection(t *testing.T) {
 	request := httptest.NewRequest(http.MethodGet, "http://durtwall.local/admin/backup", nil)
-	if !isOWASPProbe(request) {
+	if !isOWASPProbe(request, nil) {
 		t.Fatal("expected a top-level admin-surface path (A01) to be detected")
 	}
 }
@@ -146,9 +146,28 @@ func TestOWASPProbeDetection(t *testing.T) {
 func TestOWASPProbeIgnoresNestedAdminNamespace(t *testing.T) {
 	for _, path := range []string{"/rest/admin/application-configuration", "/rest/admin/application-version", "/api/v1/admin/settings"} {
 		request := httptest.NewRequest(http.MethodGet, "http://durtwall.local"+path, nil)
-		if isOWASPProbe(request) {
+		if isOWASPProbe(request, nil) {
 			t.Fatalf("expected a nested /admin namespace (%s) NOT to be flagged as a probe", path)
 		}
+	}
+}
+
+// TestOWASPProbeRespectsTenantWhitelist proves a tenant can whitelist a legitimate path that
+// would otherwise match a probe marker (dashboard WAF "Decepção" tab, configs.probe_whitelist) -
+// e.g. a tenant whose real app genuinely has a top-level /admin panel for its own staff.
+func TestOWASPProbeRespectsTenantWhitelist(t *testing.T) {
+	whitelist := []string{"/admin/health", "/admin/status*"}
+	whitelisted := httptest.NewRequest(http.MethodGet, "http://durtwall.local/admin/health", nil)
+	if isOWASPProbe(whitelisted, whitelist) {
+		t.Fatal("expected an exact-match whitelisted path not to be flagged")
+	}
+	wildcarded := httptest.NewRequest(http.MethodGet, "http://durtwall.local/admin/status/detailed", nil)
+	if isOWASPProbe(wildcarded, whitelist) {
+		t.Fatal("expected a wildcard-whitelisted path not to be flagged")
+	}
+	stillProbed := httptest.NewRequest(http.MethodGet, "http://durtwall.local/admin/backup", nil)
+	if !isOWASPProbe(stillProbed, whitelist) {
+		t.Fatal("expected a non-whitelisted admin path to still be flagged")
 	}
 }
 

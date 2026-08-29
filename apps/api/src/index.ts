@@ -204,7 +204,7 @@ const app = new Elysia()
         await updateConfigRulesStatus(tenantId, typeof error === 'string' && error ? error : null);
       }
     }
-    // IPs a DurtWall instance saw hit a honeypot (isScanner()/deception.go) since its last
+    // IPs a DurtWall instance saw hit a honeypot (isOWASPProbe()/deception.go) since its last
     // heartbeat, keyed by tenant. TTL comes from that tenant's own configs.ip_block_ttl_seconds
     // (read server-side in recordBlockedIp), not trusted from the edge. Every other fleet
     // instance picks the block up on its next routing-table poll (~15s), so a fast multi-instance
@@ -214,7 +214,25 @@ const app = new Elysia()
       for (const [tenantId, ips] of Object.entries(input.blockedIps as Record<string, unknown>)) {
         if (!Array.isArray(ips)) continue;
         for (const ip of ips) {
-          if (typeof ip === 'string' && ip) await recordBlockedIp(tenantId, ip);
+          if (typeof ip !== 'string' || !ip) continue;
+          const isFirst = await recordBlockedIp(tenantId, ip);
+          // Alert on the honeypot itself, not just later honeytoken misuse: a tenant should know
+          // an attacker is on their perimeter right when they're first caught, whether or not that
+          // attacker ever acts on a stolen honeytoken. Scoped to first-seen-ever per (tenant, ip) -
+          // no re-alert flood from the same IP getting re-flagged after its block simply expires.
+          if (isFirst) {
+            const config = await getPersistedConfig(tenantId);
+            if (config?.alertWebhookUrl) {
+              void sendWebhookAlert(config.alertWebhookUrl, `DurtOne: um IP (${ip}) caiu no honeypot do DurtWall e foi marcado como malicioso - isso costuma indicar uma varredura ou tentativa de exploração ativa contra o seu perímetro.`);
+            }
+            await recordAuditLog({
+              tenantId,
+              actorType: 'system',
+              actorId: 'honeypot-detection',
+              action: 'honeypot.triggered',
+              metadata: { ip },
+            });
+          }
         }
       }
     }
@@ -468,6 +486,7 @@ const app = new Elysia()
       honeypotMode: persisted.honeypotMode ?? 'dynamic',
       honeypotStaticTemplate: persisted.honeypotStaticTemplate ?? null,
       ipBlockTtlSeconds: persisted.ipBlockTtlSeconds ?? 86400,
+      probeWhitelist: persisted.probeWhitelist ?? '',
       ...(persisted.settings ?? {}),
     };
   })
@@ -487,6 +506,7 @@ const app = new Elysia()
         honeypotMode: response.honeypotMode,
         honeypotStaticTemplate: response.honeypotStaticTemplate,
         ipBlockTtlSeconds: response.ipBlockTtlSeconds,
+        probeWhitelist: response.probeWhitelist,
       });
       return response;
     } catch {

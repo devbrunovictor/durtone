@@ -102,6 +102,9 @@ type tenantRoute struct {
 	// shapeProfile is the SAME persistent object across every routing-table rebuild (fetched by
 	// tenant ID from proxyServer.shapeProfileFor, not stored per-poll) - see shape.go.
 	shapeProfile *shapeProfile
+	// probeWhitelist is this tenant's own escape hatch for a legitimate path that happens to match
+	// an isOWASPProbe marker (dashboard WAF "Decepção" tab) - see deception.go.
+	probeWhitelist []string
 }
 
 type routingTable map[string]*tenantRoute
@@ -214,22 +217,14 @@ func (server *proxyServer) ServeHTTP(writer http.ResponseWriter, request *http.R
 		return
 	}
 	clientIP := clientKey(request)
-	if _, blocked := route.blockedIPs[clientIP]; blocked {
-		// Checked before the rate limiter on purpose: an already-confirmed-malicious IP
-		// shouldn't spend a token-bucket slot it'll never get to use anyway.
-		server.logger.request(route.tenantID, request, http.StatusForbidden, elapsedMilliseconds(started), true, "ip_blocked")
-		writeJSONError(writer, http.StatusForbidden, "blocked")
-		return
-	}
-	if !server.limiter.allow(clientIP, started) {
-		server.logger.request(route.tenantID, request, http.StatusTooManyRequests, elapsedMilliseconds(started), true, "rate_limit")
-		writeJSONError(writer, http.StatusTooManyRequests, "rate limit exceeded")
-		return
-	}
-	// isOWASPProbe() is DurtOne's OWASP-Top-Ten-flavored probe signal (admin/config/VCS exposure,
-	// path traversal - A01/A05) - a hit here is also what marks the source IP as malicious, via
-	// pendingBlockedIPs, so it gets rejected on any subsequent request to a real endpoint too.
-	if isOWASPProbe(request) {
+	// isOWASPProbe() (OWASP-Top-Ten-flavored probe signal: admin/config/VCS exposure, path
+	// traversal - A01/A05) is checked FIRST, before the IP-block and rate-limit checks below, on
+	// purpose: once an IP is confirmed malicious it must keep seeing the same convincing decoy on
+	// honeypot paths. Serving it a blunt 403 here instead would tip the attacker off that they've
+	// been detected, so they'd stop interacting with the honeypot instead of continuing to leak
+	// intel (and honeytokens) through it - the whole point of a honeypot is that it's always
+	// reachable, unconditionally, for exactly the IPs it already caught.
+	if isOWASPProbe(request, route.probeWhitelist) {
 		server.pendingBlockedIPs.report(route.tenantID, clientIP)
 		status, err := server.honeypot.Respond(context.Background(), route, request, writer)
 		if err != nil {
@@ -240,11 +235,28 @@ func (server *proxyServer) ServeHTTP(writer http.ResponseWriter, request *http.R
 		server.logger.request(route.tenantID, request, status, elapsedMilliseconds(started), true, "honeypot")
 		return
 	}
-	interruption, err := route.waf.inspect(request)
-	if err != nil {
-		server.logger.request(route.tenantID, request, http.StatusInternalServerError, elapsedMilliseconds(started), true, "waf_error")
-		writeJSONError(writer, http.StatusInternalServerError, "WAF inspection failed")
+	if _, blocked := route.blockedIPs[clientIP]; blocked {
+		server.logger.request(route.tenantID, request, http.StatusForbidden, elapsedMilliseconds(started), true, "ip_blocked")
+		writeJSONError(writer, http.StatusForbidden, "blocked")
 		return
+	}
+	if !server.limiter.allow(clientIP, started) {
+		server.logger.request(route.tenantID, request, http.StatusTooManyRequests, elapsedMilliseconds(started), true, "rate_limit")
+		writeJSONError(writer, http.StatusTooManyRequests, "rate limit exceeded")
+		return
+	}
+	var interruption *types.Interruption
+	// ExcludePaths (config.yaml, process-wide) skips Coraza entirely for known-noisy protocol
+	// traffic (e.g. "/socket.io/*") that legitimate CRS rules sometimes flag as anomalous - an
+	// operator-controlled escape hatch, not a per-tenant policy.
+	if !matchesAnyPathPattern(request.URL.Path, server.config.ExcludePaths) {
+		var err error
+		interruption, err = route.waf.inspect(request)
+		if err != nil {
+			server.logger.request(route.tenantID, request, http.StatusInternalServerError, elapsedMilliseconds(started), true, "waf_error")
+			writeJSONError(writer, http.StatusInternalServerError, "WAF inspection failed")
+			return
+		}
 	}
 	if interruption != nil && route.mode == "block" {
 		status := interruption.Status

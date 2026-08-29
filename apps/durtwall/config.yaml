@@ -9,3 +9,5 @@ honeypot_image: nginx:alpine
 honeypot_port: 8081
 control_plane_url: "http://localhost:3000"
 fleet_token:
+exclude_paths:
+  - /socket.io/*

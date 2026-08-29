@@ -81,8 +81,15 @@ var anywhereProbeMarkers = []string{"/.env", "/.git"}
 // plain substring checks are fine and intentionally don't need to distinguish nesting depth.
 var traversalProbeMarkers = []string{"../", "/etc/passwd"}
 
-func isOWASPProbe(request *http.Request) bool {
+// isOWASPProbe checks the marker heuristics above the tenant's own probeWhitelist (dashboard WAF
+// "Decepção" tab, configs.probe_whitelist) - a customer-configured escape hatch for a legitimate
+// path that happens to match a marker, without needing DurtWall to guess every real-world app's
+// URL conventions. Checked first so a whitelisted path never touches the marker logic at all.
+func isOWASPProbe(request *http.Request, probeWhitelist []string) bool {
 	path := strings.ToLower(request.URL.Path)
+	if matchesAnyPathPattern(path, probeWhitelist) {
+		return false
+	}
 
 	for _, marker := range topLevelProbeMarkers {
 		if path == marker || strings.HasPrefix(path, marker+"/") {

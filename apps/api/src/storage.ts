@@ -23,6 +23,7 @@ export type PersistedConfig = {
   honeypotMode?: string;
   honeypotStaticTemplate?: { status: number; body: string } | null;
   ipBlockTtlSeconds?: number;
+  probeWhitelist?: string;
 };
 
 export type PersistedEndpoint = {
@@ -61,7 +62,8 @@ export async function getPersistedConfig(tenantId: string): Promise<PersistedCon
   const rows = await client<PersistedConfig[]>`
     select upstream, mode, alert_webhook_url as "alertWebhookUrl", custom_rules as "customRules",
       custom_rules_error as "customRulesError", settings, honeypot_mode as "honeypotMode",
-      honeypot_static_template as "honeypotStaticTemplate", ip_block_ttl_seconds as "ipBlockTtlSeconds"
+      honeypot_static_template as "honeypotStaticTemplate", ip_block_ttl_seconds as "ipBlockTtlSeconds",
+      probe_whitelist as "probeWhitelist"
     from configs
     where tenant_id = ${tenantId}
     order by updated_at desc
@@ -93,8 +95,8 @@ export async function persistConfig(tenantId: string, config: PersistedConfig) {
   if (!client || !tenantId) return false;
 
   await client.unsafe(
-    `insert into configs (tenant_id, upstream, mode, alert_webhook_url, custom_rules, settings, honeypot_mode, honeypot_static_template, ip_block_ttl_seconds)
-     values ($1, $2, $3, $4, $5, '${jsonLiteral(config.settings ?? {})}'::jsonb, $6, '${jsonLiteral(config.honeypotStaticTemplate ?? null)}'::jsonb, $7)`,
+    `insert into configs (tenant_id, upstream, mode, alert_webhook_url, custom_rules, settings, honeypot_mode, honeypot_static_template, ip_block_ttl_seconds, probe_whitelist)
+     values ($1, $2, $3, $4, $5, '${jsonLiteral(config.settings ?? {})}'::jsonb, $6, '${jsonLiteral(config.honeypotStaticTemplate ?? null)}'::jsonb, $7, $8)`,
     [
       tenantId,
       config.upstream,
@@ -103,6 +105,7 @@ export async function persistConfig(tenantId: string, config: PersistedConfig) {
       config.customRules ?? null,
       config.honeypotMode ?? 'dynamic',
       config.ipBlockTtlSeconds ?? 86400,
+      config.probeWhitelist ?? null,
     ],
   );
   return true;
@@ -525,7 +528,16 @@ export type EdgeRoute = {
   honeypotStaticTemplate: { status: number; body: string } | null;
   knownEndpoints: EdgeRouteEndpointHint[];
   blockedIps: string[];
+  probeWhitelist: string[];
 };
+
+// Splits a tenant's newline-separated probe-whitelist textarea (dashboard WAF "Decepção" tab)
+// into a clean array for DurtWall - trims each line and drops empties, so a stray blank line
+// doesn't become a whitelist entry that matches nothing (or, if ever misused, everything).
+function parseProbeWhitelist(raw: string | null): string[] {
+  if (!raw) return [];
+  return raw.split('\n').map((line) => line.trim()).filter(Boolean);
+}
 
 const MAX_KNOWN_ENDPOINTS_PER_TENANT = 200;
 const MAX_BLOCKED_IPS_PER_TENANT = 5000;
@@ -541,13 +553,14 @@ const MAX_BLOCKED_IPS_PER_TENANT = 5000;
 export async function listActiveRoutes(): Promise<EdgeRoute[]> {
   const client = database();
   if (!client) return [];
-  const routes = await client<Omit<EdgeRoute, 'knownEndpoints' | 'blockedIps'>[]>`
+  const routes = await client<Array<Omit<EdgeRoute, 'knownEndpoints' | 'blockedIps' | 'probeWhitelist'> & { probeWhitelist: string | null }>>`
     select d.hostname, d.tenant_id as "tenantId", c.upstream, c.mode,
       c.alert_webhook_url as "alertWebhookUrl", c.custom_rules as "customRules", c.settings,
-      c.honeypot_mode as "honeypotMode", c.honeypot_static_template as "honeypotStaticTemplate"
+      c.honeypot_mode as "honeypotMode", c.honeypot_static_template as "honeypotStaticTemplate",
+      c.probe_whitelist as "probeWhitelist"
     from domains d
     join lateral (
-      select upstream, mode, alert_webhook_url, custom_rules, settings, honeypot_mode, honeypot_static_template
+      select upstream, mode, alert_webhook_url, custom_rules, settings, honeypot_mode, honeypot_static_template, probe_whitelist
       from configs
       where tenant_id = d.tenant_id
       order by updated_at desc
@@ -591,27 +604,32 @@ export async function listActiveRoutes(): Promise<EdgeRoute[]> {
     ...route,
     knownEndpoints: endpointsByTenant.get(route.tenantId) ?? [],
     blockedIps: blockedByTenant.get(route.tenantId) ?? [],
+    probeWhitelist: parseProbeWhitelist(route.probeWhitelist),
   }));
 }
 
 /**
  * Called from the edge heartbeat when a DurtWall instance reports IPs that just hit a honeypot
- * (apps/durtwall's isScanner()/deception.go). Upserts with a fresh expiry so a repeat offender's
+ * (apps/durtwall's isOWASPProbe()/deception.go). Upserts with a fresh expiry so a repeat offender's
  * block keeps sliding forward instead of expiring mid-attack. `ttlSeconds` is read server-side
  * from the tenant's own configs.ip_block_ttl_seconds rather than trusted from the edge, since
- * DurtWall doesn't need to know the tenant's TTL to report a hit.
+ * DurtWall doesn't need to know the tenant's TTL to report a hit. Returns whether this IP was
+ * NEVER seen before for this tenant (a fresh insert, not just an expiry refresh) - the caller uses
+ * this to alert the tenant only the first time a given IP shows up, not on every repeat probe.
  */
-export async function recordBlockedIp(tenantId: string, ip: string): Promise<void> {
+export async function recordBlockedIp(tenantId: string, ip: string): Promise<boolean> {
   const client = database();
-  if (!client) return;
-  await client`
+  if (!client) return false;
+  const rows = await client<Array<{ isFirst: boolean }>>`
     insert into blocked_ips (tenant_id, ip, reason, expires_at)
     select ${tenantId}, ${ip}, 'honeypot',
       now() + make_interval(secs => coalesce((
         select ip_block_ttl_seconds from configs where tenant_id = ${tenantId} order by updated_at desc limit 1
       ), 86400))
     on conflict (tenant_id, ip) do update set expires_at = excluded.expires_at, reason = excluded.reason
+    returning (xmax = 0) as "isFirst"
   `;
+  return rows[0]?.isFirst ?? false;
 }
 
 export type PersistedBlockedIp = {

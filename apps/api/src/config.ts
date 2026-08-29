@@ -24,6 +24,10 @@ export const configSchema = z.object({
   // TTL (segundos) de quanto tempo um IP fica bloqueado depois de cair num honeypot antes de
   // voltar a poder acessar endpoints reais. 5min-30dias.
   ipBlockTtlSeconds: z.number().int().min(300).max(2_592_000).optional(),
+  // Escape hatch: paths que o tenant sabe serem legítimos mesmo batendo num marcador do
+  // isOWASPProbe (ex.: um /admin de verdade da própria aplicação) - uma entrada por linha,
+  // aceita "*" no final como prefixo. Nunca desliga os marcadores padrão, só isenta esses paths.
+  probeWhitelist: z.string().max(MAX_CUSTOM_RULES_LENGTH).optional(),
 });
 
 export type WafConfig = z.infer<typeof configSchema>;
@@ -38,4 +42,5 @@ export const DEFAULT_WAF_CONFIG: WafConfig = {
   honeypotMode: 'dynamic',
   honeypotStaticTemplate: null,
   ipBlockTtlSeconds: 86400,
+  probeWhitelist: '',
 };

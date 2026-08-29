@@ -65,6 +65,11 @@ export const configs = pgTable('configs', {
   honeypotMode: varchar('honeypot_mode', { length: 16 }).default('dynamic').notNull(),
   honeypotStaticTemplate: jsonb('honeypot_static_template').$type<{ status: number; body: string } | null>(),
   ipBlockTtlSeconds: integer('ip_block_ttl_seconds').default(86400).notNull(),
+  // Escape hatch pro tenant liberar um path legitimo que bateria num marcador do isOWASPProbe
+  // (ex.: um /admin de verdade da aplicacao dele) - uma entrada por linha, aceita "*" no final
+  // como prefixo (ver apps/durtwall's matchesAnyPathPattern). Nunca sobrescreve os marcadores
+  // padrao, so' isenta esses paths especificos deles.
+  probeWhitelist: text('probe_whitelist'),
   ...timestamps,
 });
 

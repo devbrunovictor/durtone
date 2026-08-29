@@ -93,6 +93,73 @@ func TestUpstreamProxyRewritesHostHeader(t *testing.T) {
 	}
 }
 
+// TestHoneypotStaysReachableForAlreadyBlockedIP proves an attacker whose IP was already marked
+// malicious keeps getting the convincing honeypot decoy on honeypot paths, never a blunt 403 - a
+// block response on a honeypot path would tip the attacker off that they'd been detected, so
+// they'd stop interacting with it (and stop leaking intel/honeytokens through it) instead of
+// continuing to think it's the real app. Real (non-honeypot) endpoints still enforce the block.
+func TestHoneypotStaysReachableForAlreadyBlockedIP(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, _ *http.Request) {
+		_, _ = writer.Write([]byte("real upstream"))
+	}))
+	defer upstream.Close()
+
+	server, err := newServer(defaultConfig())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer server.close()
+	seedRoute(t, server, "durtwall.local", "tenant-1", upstream.URL, "monitor", false, false)
+
+	table := *server.routes.Load()
+	table["durtwall.local"].blockedIPs = map[string]struct{}{"203.0.113.7": {}}
+	server.routes.Store(&table)
+
+	honeypotRequest := httptest.NewRequest(http.MethodGet, "http://durtwall.local/admin/backup", nil)
+	honeypotRequest.RemoteAddr = "203.0.113.7:5555"
+	honeypotResponse := httptest.NewRecorder()
+	server.ServeHTTP(honeypotResponse, honeypotRequest)
+	if honeypotResponse.Code == http.StatusForbidden {
+		t.Fatalf("expected the already-blocked IP to still get the honeypot decoy, got a blunt 403")
+	}
+
+	realRequest := httptest.NewRequest(http.MethodGet, "http://durtwall.local/api/orders", nil)
+	realRequest.RemoteAddr = "203.0.113.7:5555"
+	realResponse := httptest.NewRecorder()
+	server.ServeHTTP(realResponse, realRequest)
+	if realResponse.Code != http.StatusForbidden {
+		t.Fatalf("expected the same blocked IP to still be rejected on a REAL endpoint, got %d", realResponse.Code)
+	}
+}
+
+// TestExcludePathsSkipsWAFInspection proves config.yaml's exclude_paths (e.g. "/socket.io/*")
+// bypasses Coraza entirely for matching paths - an escape hatch for protocol-level traffic
+// (WebSocket/long-polling handshakes) that legitimate CRS rules sometimes flag as anomalous.
+func TestExcludePathsSkipsWAFInspection(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, _ *http.Request) {
+		_, _ = writer.Write([]byte("upstream ok"))
+	}))
+	defer upstream.Close()
+
+	config := defaultConfig()
+	config.ExcludePaths = []string{"/socket.io/*"}
+	server, err := newServer(config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer server.close()
+	seedRoute(t, server, "durtwall.local", "tenant-1", upstream.URL, "block", false, false)
+
+	// A payload that would normally trip the SQLi rule (id:100001, waf.go) - excluded path should
+	// sail through untouched instead of getting a 403.
+	request := httptest.NewRequest(http.MethodGet, "http://durtwall.local/socket.io/?sql=%27%20OR%20%271%27=%271", nil)
+	response := httptest.NewRecorder()
+	server.ServeHTTP(response, request)
+	if response.Code != http.StatusOK {
+		t.Fatalf("expected the excluded path to skip WAF inspection and reach the upstream, got %d: %s", response.Code, response.Body.String())
+	}
+}
+
 func TestShapeProfileClassifiesAndGeneratesMatchingToken(t *testing.T) {
 	profile := &shapeProfile{}
 	profile.observe(shapeKindAuthorization, "Bearer sk_live_abcdEFGH12345678")
