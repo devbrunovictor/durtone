@@ -41,9 +41,19 @@ func (limiter *tokenBucketLimiter) allow(key string, now time.Time) bool {
 	state.tokens--
 	limiter.buckets[key] = state
 	if now.Sub(limiter.lastTrim) > 10*time.Minute {
-		for candidate, value := range limiter.buckets {
-			if now.Sub(value.seen) > 15*time.Minute {
+		// Cap absoluto: se o mapa cresceu demais (DDoS), trim mais agressivamente
+		if len(limiter.buckets) > maxBucketEntries {
+			for candidate := range limiter.buckets {
 				delete(limiter.buckets, candidate)
+				if len(limiter.buckets) <= maxBucketEntries/2 {
+					break
+				}
+			}
+		} else {
+			for candidate, value := range limiter.buckets {
+				if now.Sub(value.seen) > 15*time.Minute {
+					delete(limiter.buckets, candidate)
+				}
 			}
 		}
 		limiter.lastTrim = now
@@ -52,15 +62,35 @@ func (limiter *tokenBucketLimiter) allow(key string, now time.Time) bool {
 }
 
 func clientKey(request *http.Request) string {
-	if forwarded := request.Header.Get("X-Forwarded-For"); forwarded != "" {
+	// Só confia em X-Forwarded-For quando o IP conectado é um proxy confiável.
+	// Isso previne bypass de rate limiting por spoofing de header.
+	host, _, err := net.SplitHostPort(request.RemoteAddr)
+	if err != nil {
+		host = request.RemoteAddr
+	}
+	if forwarded := request.Header.Get("X-Forwarded-For"); forwarded != "" && isTrustedProxy(host) {
 		return strings.TrimSpace(strings.Split(forwarded, ",")[0])
 	}
-	host, _, err := net.SplitHostPort(request.RemoteAddr)
-	if err == nil {
-		return host
-	}
-	return request.RemoteAddr
+	return host
 }
+
+// isTrustedProxy verifica se o IP de conexão é um proxy conhecido.
+// Em produção, substituir por lista configurável via YAML/env.
+func isTrustedProxy(ip string) bool {
+	// localhost e redes privadas são proxies locais legítimos
+	if ip == "127.0.0.1" || ip == "::1" || ip == "localhost" {
+		return true
+	}
+	parsed := net.ParseIP(ip)
+	if parsed == nil {
+		return false
+	}
+	// 10.x, 172.16-31.x, 192.168.x
+	return parsed.IsPrivate()
+}
+
+// maxBucketEntries limita o crescimento do mapa de buckets sob DDoS.
+const maxBucketEntries = 100_000
 
 func min(left, right float64) float64 {
 	if left < right {

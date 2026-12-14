@@ -7,8 +7,7 @@
  * one less dependency to trust the version/shape of.
  *
  * Built from AbacatePay's public docs, not verified against a live account (no AbacatePay
- * merchant account exists for this project yet) - same caveat as apps/api/src/flyCerts.ts's Fly
- * certificate integration when it was first written. The base path/response shape may need a
+ * merchant account exists for this project yet). The base path/response shape may need a
  * small adjustment once tested against a real API key; the `raw` field on results keeps
  * whatever AbacatePay actually returned so that's fixable without losing information.
  */

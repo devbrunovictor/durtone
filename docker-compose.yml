@@ -19,5 +19,22 @@ services:
     ports:
       - "56379:6379"
 
+  presidio:
+    image: mcr.microsoft.com/presidio-analyzer:latest
+    container_name: durtone-presidio
+    restart: unless-stopped
+    ports:
+      - "9000:3000"
+    environment:
+      PRESIDIO_ANALYZER_RECOGNIZERS: "CreditCard,Phone,Email,Person,Location,Date,IPAddress"
+      PRESIDIO_ANALYZER_LANGUAGE: "pt,en"
+
+  presidio-anonymizer:
+    image: mcr.microsoft.com/presidio-anonymizer:latest
+    container_name: durtone-presidio-anonymizer
+    restart: unless-stopped
+    ports:
+      - "9001:3000"
+
 volumes:
   durtone-postgres-data:

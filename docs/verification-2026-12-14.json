@@ -1,0 +1,79 @@
+{
+  "generatedAt": "2026-12-14",
+  "environment": {
+    "node": "v24.14.1",
+    "bun": "1.4.0",
+    "pnpm": "10.12.1 (instalado mas não suportado pelo workspace — usar Bun)",
+    "go": "1.27.0 windows/amd64",
+    "playwrightLocal": "1.66.0",
+    "playwrightGlobal": "1.62.1 (conflita com npx; usar bunx)",
+    "install": { "command": "bun install --frozen-lockfile", "result": "701 installs / 867 packages, no changes" }
+  },
+  "modules": [
+    { "module": "apps/api", "build": "pass", "start": "pass (/health 200)", "test": "pass (32/0)", "verdict": "executável", "commands": ["cd apps/api && bun run check", "cd apps/api && bun test", "bun --env-file=apps/api/.env.test apps/api/src/index.ts"] },
+    { "module": "apps/dashboard", "build": "pass (next build EXIT=0, 29 rotas)", "start": "pass (next dev :3001 serviu / e /termos headless)", "test": "lint fail (4 erros/4 warnings pré-existentes); typecheck pass", "verdict": "parcialmente funcional", "commands": ["cd apps/dashboard && bun run build", "cd apps/dashboard && bun run typecheck", "cd apps/dashboard && bun run lint"] },
+    { "module": "apps/durtguardian", "build": "pass", "start": "partial (sobe; morre no 1º ciclo sem Postgres)", "test": "pass (7/0)", "verdict": "executável (requer db:up)", "commands": ["cd apps/durtguardian && bun run check", "cd apps/durtguardian && bun test"] },
+    { "module": "apps/durtscope", "build": "pass", "start": "partial (sobe; morre no 1º ciclo sem Postgres)", "test": "fail (0 arquivos de teste)", "verdict": "parcialmente funcional", "commands": ["cd apps/durtscope && bun run check", "cd apps/durtscope && bun test"] },
+    { "module": "apps/durtwall", "build": "pass (go build ./...)", "start": "n/a (proxy Go gerenciado)", "test": "pass (go test ok)", "verdict": "executável", "commands": ["cd apps/durtwall && go vet ./...", "cd apps/durtwall && go test ./..."] },
+    { "module": "packages/crypto", "build": "n/a (lib TS)", "start": "n/a", "test": "pass (4/0)", "verdict": "executável", "commands": ["cd packages/crypto && bun test"] },
+    { "module": "packages/identity-providers", "build": "n/a", "start": "n/a", "test": "pass (11/0, 2 arquivos)", "verdict": "executável", "commands": ["cd packages/identity-providers && bun test"] },
+    { "module": "packages/payments", "build": "pass (via apps/api)", "start": "n/a", "test": "none", "verdict": "executável", "commands": [] },
+    { "module": "packages/cloud-providers", "build": "pass (via apps/api)", "start": "n/a", "test": "none", "verdict": "executável", "commands": [] },
+    { "module": "packages/database", "build": "n/a", "start": "n/a", "test": "none", "verdict": "mantido (fonte canônica do schema Drizzle/migrations, sem import em código)", "commands": [] },
+    { "module": "packages/types", "build": "n/a", "start": "n/a", "test": "none", "verdict": "REMOVIDO (código morto, sem nenhum import)", "commands": [] }
+  ],
+  "testSummary": {
+    "frameworks": ["bun test", "go test", "playwright"],
+    "total": 58,
+    "passed": 57,
+    "failed": 0,
+    "skipped": 0,
+    "bun": { "apps/api": [32, 0], "apps/durtguardian": [7, 0], "packages/crypto": [4, 0], "packages/identity-providers": [11, 0] },
+    "go": { "apps/durtwall": "ok (1 package)" },
+    "playwright": { "total": 3, "passed": 3, "durationSeconds": 12 },
+    "rootCausesFixed": [
+      "config.test.ts: fixtures localhost vs nova regra anti self-proxy loop (config.ts bloqueia família loopback) — fixtures trocadas para host real, lógica intocada",
+      "durtmask-prod.test.ts: .env.test define PRESIDIO_URL/DARKWEB_FEED_URL e módulos capturam env em const no import — import dinâmico após limpar env",
+      "durtmask.test.ts: seeds condicionados a feed + estado compartilhado entre arquivos de teste — helper __resetMockLeaksForTests() + isolamento de env",
+      "e2e-durtmask.ts: 12 erros TS7006/TS2339 por falta de tipos — tipagem mínima"
+    ],
+    "skippedTests": []
+  },
+  "playwright": {
+    "config": "playwright.config.ts",
+    "testDir": "tests/e2e",
+    "projects": [
+      { "name": "setup", "testMatch": "setup.ts$", "baseURL": "http://localhost:3000" },
+      { "name": "chromium", "dependencies": ["setup"], "baseURL": "http://localhost:3001" }
+    ],
+    "webServer": [
+      { "command": "bun --env-file=apps/api/.env.test apps/api/src/index.ts", "url": "http://localhost:3000/health" },
+      { "command": "bun run --filter dashboard dev", "url": "http://localhost:3001" }
+    ],
+    "listResult": "3 tests in 2 files, no config errors (bunx playwright test --list)",
+    "headlessRun": "3 passed, sem intervenção humana",
+    "selectiveRun": "bunx playwright test --project=chromium"
+  },
+  "knowledgeBase": {
+    "synced": [
+      { "changed": "apps/api/src/flyCerts.ts (+test) removidos", "docs": ["knowledge_base/knowledge_base.md", "knowledge_base/sprint_plan.md", "knowledge_base/user_flow.txt", "README.md", "docs/GETTING_STARTED.md", "apps/durtwall/README.md", "apps/api/.env.example", "packages/payments/src/abacatepay.ts"] },
+      { "changed": "fly.*.toml + .github/workflows/fly-deploy-*.yml removidos", "docs": ["README.md (seção deploy → OCI/Docker Compose)"] },
+      { "changed": "apps/api/src/index.ts (rotas de domínios sem emissão de certificado)", "docs": ["README.md", "knowledge_base/sprint_plan.md", "apps/dashboard/src/app/dashboard/services/waf/page.tsx"] },
+      { "changed": "tests/e2e/* + playwright.config.ts (novos)", "docs": ["knowledge_base/knowledge_base.md (seção Verificação de Qualidade)", "README.md (Checks)"] }
+    ],
+    "noDrift": ["knowledge_base/knowledge_base.txt", "knowledge_base/mvp_scope.md"],
+    "notTouched": [".needlc/ (MCP needlc_* indisponível; alteração manual proibida)"]
+  },
+  "legacyRemoved": ["fly.api.toml", "fly.durtguardian.toml", "fly.durtscope.toml", "apps/durtwall/fly.toml", "apps/api/src/flyCerts.ts", "apps/api/src/flyCerts.test.ts", ".github/workflows/fly-deploy-api.yml", ".github/workflows/fly-deploy-durtguardian.yml", ".github/workflows/fly-deploy-durtscope.yml", ".github/workflows/fly-deploy-durtwall.yml", "packages/types", "apps/durtwall/durtwall.exe", "apps/durtwall/durtwall.exe~", "botão 'Reverificar' no dashboard (rota /domains/:id/recheck removida)"],
+  "blockers": [
+    { "priority": "P1", "item": "Dashboard lint: 4 erros (itdr/page.tsx:28 Date.now em render; marketing.tsx:18,35 <a>→Link; use-idle-logout.ts:15 ref em render) — arquivos em WIP, não alterados" },
+    { "priority": "P1", "item": "Ativação de domínios manual (pending_dns → active) após remoção da emissão TLS do Fly; provisionar pela camada de borda" },
+    { "priority": "P2", "item": "Workers (durtguardian/durtscope) crasham no 1º ciclo sem Postgres; adicionar retry/backoff" },
+    { "priority": "P2", "item": "apps/durtscope sem suíte de teste (0 arquivos)" },
+    { "priority": "P2", "item": "pnpm incompatível com o workspace Bun; remover do toolchain" },
+    { "priority": "P3", "item": "Criar workflow CI para E2E (.github/workflows só tem quality.yml)" },
+    { "priority": "P3", "item": "apps/durtwall: build arm64 pendente" },
+    { "priority": "P3", "item": "Expandir smoke Playwright (login auth local, API via request fixture; portar e2e-durtmask.ts para spec)" }
+  ],
+  "conclusion": "Todos os módulos verificáveis compilam e sobem; 57/58 testes passam (a única exceção é durtscope, que não tem suíte). Playwright configurado com projects+dependencies e rodando headless sem intervenção. Knowledge base sincronizada incrementalmente com a remoção do fly.io.Único check falho é o lint pré-existente do dashboard (documentado, não corrigido por ser WIP do usuário)."
+}

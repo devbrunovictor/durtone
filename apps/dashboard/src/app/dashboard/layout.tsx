@@ -13,6 +13,7 @@ import { getActiveTenantId, setActiveCountry, setActiveTenantId } from "@/lib/ac
 import { LoginScreen } from "@/components/login-screen";
 import { OnboardingScreen } from "@/components/onboarding-screen";
 import { TenantSwitcher } from "@/components/tenant-switcher";
+import { ErrorBoundary } from "@/components/error-boundary";
 import { NAV_ITEMS } from "@/components/nav-items";
 import { DashboardShellContext, describeDomainStatus, emptyStats, mergeRefreshIntervals, type Domain, type Membership, type Stats } from "@/components/dashboard-shell-context";
 
@@ -78,7 +79,11 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
         <TenantSwitcher memberships={memberships} activeTenantId={activeTenantId} onSwitch={switchTenant} onCreateNew={() => setCreatingTenant(true)} />
         <nav>{NAV_ITEMS.map(({ href, label, icon: Icon }) => {
           const active = isNavItemActive(href);
-          return <Link key={href} href={href} className={active ? "nav-item active" : "nav-item"} onClick={() => setMobileNav(false)}><Icon size={17} /><span>{label}</span>{href === "/dashboard/surface" && stats.shadowApis > 0 && <b>{stats.shadowApis}</b>}</Link>;
+          // O contador de Shadow APIs só aparece se o tenant habilitar (surfaceBadgeEnabled) -
+          // off por default. A config é lida via /api/v1/stats (polling) e alternada na página
+          // de Superfície de API.
+          const showShadowBadge = href === "/dashboard/surface" && stats.surfaceBadgeEnabled === true && stats.shadowApis > 0;
+          return <Link key={href} href={href} className={active ? "nav-item active" : "nav-item"} onClick={() => setMobileNav(false)}><Icon size={17} /><span>{label}</span>{showShadowBadge && <b>{stats.shadowApis}</b>}</Link>;
         })}</nav>
         <div className="sidebar-bottom">
           <div className={domainStatus.online ? "agent-status" : "agent-status offline"}><span className={domainStatus.online ? "pulse" : "pulse offline"} /><div><strong>DurtWall</strong><small>{domainStatus.label}</small></div>{domainStatus.online ? <CheckCircle2 size={16} /> : <AlertTriangle size={16} />}</div>
@@ -91,7 +96,7 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
           <button className="icon-button menu-button" onClick={() => setMobileNav(true)} aria-label="Abrir menu"><Menu size={20} /></button>
           <div className="top-actions"><span className="live-indicator"><span className="pulse" /> ao vivo</span><button className="icon-button" onClick={requestRefresh} disabled={loading} aria-label="Atualizar dados"><RefreshCw size={17} className={loading ? "spin" : ""} /></button></div>
         </header>
-        {children}
+        <ErrorBoundary>{children}</ErrorBoundary>
       </main>
     </div>
   </DashboardShellContext.Provider>;

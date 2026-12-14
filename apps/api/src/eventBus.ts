@@ -23,7 +23,11 @@ export function onEvent(type: DurtOneEvent['type'], handler: EventHandler) {
   const listeners = handlers.get(type) ?? new Set<EventHandler>();
   listeners.add(handler);
   handlers.set(type, listeners);
-  return () => listeners.delete(handler);
+  // Cleanup function: remove handler and clean up empty Sets to prevent memory leak
+  return () => {
+    listeners.delete(handler);
+    if (listeners.size === 0) handlers.delete(type);
+  };
 }
 
 export async function publishEvent(input: Omit<DurtOneEvent, 'id' | 'occurredAt'> & Partial<Pick<DurtOneEvent, 'id' | 'occurredAt'>>) {

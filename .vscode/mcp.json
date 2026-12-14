@@ -15,6 +15,27 @@
       "headers": {
         "Authorization": "Bearer ${env:VERCEL_TOKEN}"
       }
+    },
+    "needlc": {
+      "type": "stdio",
+      "command": "bunx",
+      "args": [
+        "-y",
+        "needlc-mcp",
+        "--root",
+        "C:\\Users\\duart\\durtone"
+      ]
+    }
+  },
+  "mcpServers": {
+    "needlc": {
+      "command": "npx",
+      "args": [
+        "-y",
+        "needlc-mcp",
+        "--root",
+        "C:\\Users\\duart\\durtone"
+      ]
     }
   }
 }

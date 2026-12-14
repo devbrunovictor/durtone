@@ -4,6 +4,7 @@
 !.env.example
 !.env.docker.example
 .vscode/mcp.env
+credentials
 
 # Tooling and generated output
 node_modules/
@@ -17,7 +18,15 @@ apps/durtwall/durtwall
 apps/durtwall/*.exe
 apps/durtwall/durtwall-linux-*
 
+# Playwright
+test-results/
+playwright-report/
+.auth/
+
 /knowledge_base
+
+# NeedleContext procedural memory
+/.needlc
 
 # Duplicate of /knowledge_base kept locally for Copilot context, not canonical
 /.copilot

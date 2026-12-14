@@ -1,7 +1,7 @@
 "use client";
 
 import Link from "next/link";
-import { ArrowUpRight, ShieldCheck, UserCog, Zap } from "lucide-react";
+import { ArrowUpRight, EyeOff, ShieldCheck, UserCog, Zap } from "lucide-react";
 import { apiGet } from "@/lib/api/client";
 import { usePollingResource } from "@/hooks/use-polling-resource";
 import { useDashboardShell, describeDomainStatus } from "@/components/dashboard-shell-context";
@@ -57,6 +57,15 @@ export default function ServicesPage() {
       status: providersTotal ? `${providersHealthy}/${providersTotal} provedores saudáveis` : "Nenhum provedor conectado ainda",
       health: providersTotal === 0 ? "unknown" as HeartbeatStatus : health?.durtscope.status ?? "unknown",
       error: health?.durtscope.lastError,
+    },
+    {
+      href: "/dashboard/services/durtmask",
+      icon: EyeOff,
+      name: "DurtMask",
+      description: "Privacidade corporativa: proxy anônimo, anonimização de dados PII e monitoramento de vazamentos na dark web.",
+      status: "Proxy, anonimização e monitor",
+      health: "healthy" as HeartbeatStatus,
+      error: null,
     },
   ];
 

@@ -109,6 +109,97 @@ func TestDurtWallBlocksSQLInjection(t *testing.T) {
 	}
 }
 
+// expectBlocked sends request through a block-mode server and asserts the request is rejected
+// with 403 by the WAF - the shared harness for the attack-payload tests below.
+func expectBlocked(t *testing.T, server *proxyServer, request *http.Request) {
+	t.Helper()
+	response := httptest.NewRecorder()
+	server.ServeHTTP(response, request)
+	if response.Code != http.StatusForbidden {
+		t.Fatalf("expected 403, got %d: %s", response.Code, response.Body.String())
+	}
+}
+
+// TestDurtWallBlocksSQLiPOSTJSON is the JSON-body regression test: before the WAF enabled
+// Coraza's JSON body processor, a SQLi payload in a JSON POST body was never inspected (ARGS is
+// only populated for query/urlencoded bodies). Now JSON fields reach ARGS as json.* entries and
+// must be blocked just like query-string payloads.
+func TestDurtWallBlocksSQLiPOSTJSON(t *testing.T) {
+	server, err := newServer(defaultConfig())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer server.close()
+	seedRoute(t, server, "durtwall.local", "tenant-1", "http://127.0.0.1:1", "block", false, false)
+	request := httptest.NewRequest(http.MethodPost, "http://durtwall.local/rest/user/login",
+		strings.NewReader(`{"email":"' OR '1'='1'--","password":"test"}`))
+	request.Header.Set("Content-Type", "application/json")
+	expectBlocked(t, server, request)
+}
+
+// TestDurtWallBlocksXSSPOSTJSON is the JSON-body XSS regression test, mirroring Juice Shop's
+// persistent-XSS vector (a comment/review POSTed as JSON).
+func TestDurtWallBlocksXSSPOSTJSON(t *testing.T) {
+	server, err := newServer(defaultConfig())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer server.close()
+	seedRoute(t, server, "durtwall.local", "tenant-1", "http://127.0.0.1:1", "block", false, false)
+	request := httptest.NewRequest(http.MethodPost, "http://durtwall.local/rest/products/1/reviews",
+		strings.NewReader(`{"message":"<iframe src=\"javascript:alert(`+"`xss`"+`)\">"}`))
+	request.Header.Set("Content-Type", "application/json")
+	expectBlocked(t, server, request)
+}
+
+// TestDurtWallBlocksSQLiVariants checks common SQLi evasion shapes that must all be caught by
+// the hand-written rules and/or libinjection: no-quote OR, double-quote variant, trailing
+// comment marker, UNION SELECT, and hex-encoded string literals.
+func TestDurtWallBlocksSQLiVariants(t *testing.T) {
+	server, err := newServer(defaultConfig())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer server.close()
+	seedRoute(t, server, "durtwall.local", "tenant-1", "http://127.0.0.1:1", "block", false, false)
+	payloads := []string{
+		`' OR 1=1--`,
+		`" OR "1"="1`,
+		`admin'--`,
+		`1 UNION SELECT id,email FROM users--`,
+		`1' OR '1'='1' /*`,
+		`' OR SLEEP(5)--`,
+	}
+	for _, payload := range payloads {
+		encoded := url.QueryEscape(payload)
+		request := httptest.NewRequest(http.MethodGet, "http://durtwall.local/search?q="+encoded, nil)
+		expectBlocked(t, server, request)
+	}
+}
+
+// TestDurtWallBlocksXSSQuery checks XSS variants in the query string (Juice Shop's search box
+// vector) including the iframe/javascript payload and event-handler/entity-encoded forms.
+func TestDurtWallBlocksXSSQuery(t *testing.T) {
+	server, err := newServer(defaultConfig())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer server.close()
+	seedRoute(t, server, "durtwall.local", "tenant-1", "http://127.0.0.1:1", "block", false, false)
+	payloads := []string{
+		`<iframe src="javascript:alert(` + "`xss`" + `)">`,
+		`<script>alert(1)</script>`,
+		`<img src=x onerror=alert(1)>`,
+		`javascript:alert(1)`,
+		`&#x3c;script&#x3e;alert(1)&#x3c;/script&#x3e;`,
+	}
+	for _, payload := range payloads {
+		encoded := url.QueryEscape(payload)
+		request := httptest.NewRequest(http.MethodGet, "http://durtwall.local/search?q="+encoded, nil)
+		expectBlocked(t, server, request)
+	}
+}
+
 func TestDurtWallProxiesSafeRequest(t *testing.T) {
 	upstream := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
 		body, _ := io.ReadAll(request.Body)

@@ -273,7 +273,12 @@ export type IdentityProviderRow = {
  * credential JSON shape per provider kind.
  */
 export function buildIdentityProviderConfig(row: IdentityProviderRow, decryptedCredential: string): IdentityProviderConfig {
-  const secret = JSON.parse(decryptedCredential) as Record<string, string>;
+  let secret: Record<string, string>;
+  try {
+    secret = JSON.parse(decryptedCredential) as Record<string, string>;
+  } catch {
+    throw new Error(`Credencial inválida para o provedor ${row.kind} (${row.realmOrTenant ?? 'desconhecido'}): formato JSON incorreto`);
+  }
   switch (row.kind) {
     case 'keycloak':
       return { provider: 'keycloak', baseUrl: row.baseUrl ?? '', realm: row.realmOrTenant ?? '', clientId: row.clientId ?? '', clientSecret: secret.clientSecret ?? '' };

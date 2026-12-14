@@ -31,7 +31,7 @@ The full PowerShell smoke test is documented in the root README.
 
 ## Production prerequisites
 
-Before production deployment, configure Supabase Auth, a production PostgreSQL database, Upstash Redis, secret storage, a domain customers can CNAME to for the edge fleet, `FLY_API_TOKEN`/`FLY_APP_NAME` (customer domain TLS certificates), `EDGE_FLEET_TOKEN`, backups, and a real monitoring provider. Never use `.env.dev` in production.
+Before production deployment, configure Supabase Auth, a production PostgreSQL database, Upstash Redis, secret storage, a domain customers can CNAME to for the edge fleet (TLS terminated at the edge layer — see `scripts/oci-deploy/README.md`), `EDGE_FLEET_TOKEN`, backups, and a real monitoring provider. Never use `.env.dev` in production.
 
 ## Release checks
 

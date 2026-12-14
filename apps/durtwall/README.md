@@ -1,11 +1,13 @@
 # DurtWall Edge Proxy
 
 Serviço Go do Control Plane DurtOne - **não é mais instalado pelo cliente**. Roda na infra do
-DurtOne (Fly.io) como um fleet compartilhado por todos os tenants: o cliente aponta um CNAME do
-próprio domínio para esse fleet, e cada requisição é roteada pelo `Host` header até o tenant certo.
+DurtOne (deploy Docker via `docker-compose.oci.yml`, ver `scripts/oci-deploy/README.md`) como um
+fleet compartilhado por todos os tenants: o cliente aponta um CNAME do próprio domínio para esse
+fleet, e cada requisição é roteada pelo `Host` header até o tenant certo.
 
-O processo recebe tráfego HTTP puro (o Fly Proxy termina TLS na borda usando os certificados
-emitidos via `apps/api/src/flyCerts.ts` - ver Fase 5/8 do plano), resolve o tenant pelo `Host`,
+O processo recebe tráfego HTTP puro (a terminação TLS fica na camada de borda onde o fleet estiver
+publicado - LB/CDN/proxy com certificado emitido fora do DurtOne; a antiga emissão via API do
+Fly.io foi removida junto com o deploy lá), resolve o tenant pelo `Host`,
 inspeciona a requisição com Coraza + OWASP CRS embutido (uma engine compartilhada para todos os
 tenants nesta fase - regras customizadas por tenant ainda não existem), aplica rate limiting por IP
 e encaminha ao upstream daquele tenant.
@@ -78,7 +80,7 @@ marcado como malicioso (ver "Bloqueio de IP" abaixo). Duas implementações de `
   credencial "roubada" do honeypot é rastreável e parecida com uma vazada de verdade.
 - **`dockerHoneypotManager` (`honeypot: true` no `config.yaml`, standalone/local apenas)**: sobe
   um container real via Docker SDK e faz proxy pra ele - decoy mais convincente porque é um
-  ambiente de fato, mas exige daemon Docker local, que não existe numa Fly Machine compartilhada
+  ambiente de fato, mas exige daemon Docker local, que não existe no container compartilhado
   entre tenants. Mantido funcional (`deception_test.go`) só pra esse cenário.
 
 As duas implementam a mesma interface `honeypotStrategy`, então uma futura estratégia baseada na

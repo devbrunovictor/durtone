@@ -1,4 +1,5 @@
 import { createClient } from '@supabase/supabase-js';
+import { timingSafeEqual } from 'node:crypto';
 import { listUserMemberships } from './storage';
 
 export type AuthContext = {
@@ -16,12 +17,23 @@ function localAuthAllowed() {
 
 const localTenantId = '00000000-0000-0000-0000-000000000001';
 
+// Supabase client singleton — evita criar novo pool de conexão por request
+let supabaseClient: ReturnType<typeof createClient> | null = null;
+function getSupabaseClient() {
+  if (!supabaseClient) {
+    supabaseClient = createClient(process.env.SUPABASE_URL!, process.env.SUPABASE_SERVICE_ROLE_KEY!, {
+      auth: { autoRefreshToken: false, persistSession: false },
+    });
+  }
+  return supabaseClient;
+}
+
 export async function authenticateRequest(request: Request): Promise<{ ok: true; context?: AuthContext } | { ok: false; status: 401 | 503; error: string }> {
   const authorization = request.headers.get('authorization');
   const token = authorization?.match(/^Bearer\s+(.+)$/i)?.[1];
 
   const fleetToken = process.env.EDGE_FLEET_TOKEN;
-  if (token && fleetToken && token === fleetToken) {
+  if (token && fleetToken && token.length === fleetToken.length && timingSafeEqual(Buffer.from(token), Buffer.from(fleetToken))) {
     return { ok: true, context: { userId: 'fleet' } };
   }
 
@@ -32,9 +44,7 @@ export async function authenticateRequest(request: Request): Promise<{ ok: true;
 
   if (!token) return { ok: false, status: 401, error: 'Bearer token is required' };
 
-  const supabase = createClient(process.env.SUPABASE_URL!, process.env.SUPABASE_SERVICE_ROLE_KEY!, {
-    auth: { autoRefreshToken: false, persistSession: false },
-  });
+  const supabase = getSupabaseClient();
   const { data, error } = await supabase.auth.getUser(token);
   if (error || !data.user) return { ok: false, status: 401, error: 'Invalid or expired access token' };
 
@@ -46,7 +56,7 @@ export async function authenticateRequest(request: Request): Promise<{ ok: true;
  * `X-Tenant-ID` header is only a *selector* of which membership to use this request - it is never
  * trusted on its own, always cross-checked against `listUserMemberships(userId)` server-side.
  */
-export async function requireTenant(request: Request): Promise<{ ok: true; tenantId: string; userId: string } | { ok: false; status: 400 | 401 | 403 | 409 | 503; error: string }> {
+export async function requireTenant(request: Request): Promise<{ ok: true; tenantId: string; userId: string } | { ok: false; status: 400 | 401 | 403 | 503; error: string }> {
   const result = await authenticateRequest(request);
   if (!result.ok) return result;
 
@@ -59,7 +69,7 @@ export async function requireTenant(request: Request): Promise<{ ok: true; tenan
 
   const memberships = await listUserMemberships(userId);
   if (!memberships || memberships.length === 0) {
-    return { ok: false, status: 409, error: 'no_tenant_membership' };
+    return { ok: false, status: 403, error: 'no_tenant_membership' };
   }
 
   const headerTenantId = request.headers.get('x-tenant-id');

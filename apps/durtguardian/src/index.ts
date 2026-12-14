@@ -6,9 +6,9 @@ import { buildProwlerCommand, cleanupCredentialEnv, compareWithBaseline, compute
 import { getLatestScan, listDueCloudAccounts, persistScan, touchCloudAccountScan, updateCloudAccountHealth, upsertWorkerHeartbeat, type DueCloudAccount } from './storage';
 
 const DEFAULT_INTERVAL_MS = Number(process.env.DURTGUARDIAN_INTERVAL_MS ?? 5 * 60 * 1000);
-// How long a cloud account can go unscanned before it's picked up again. Defaults to the tick
-// interval itself - one deliberately simple cadence instead of separate 5min/1h schedules.
 const STALE_MS = Number(process.env.DURTGUARDIAN_STALE_MS ?? DEFAULT_INTERVAL_MS);
+// Timeout máximo para um scan Prowler — evita que processo travado bloqueie o ciclo inteiro
+const PROWLER_TIMEOUT_MS = Number(process.env.DURTGUARDIAN_PROWLER_TIMEOUT_MS ?? 10 * 60 * 1000);
 const OUTPUT_FILENAME = 'durtguardian-scan';
 
 async function runProwlerScan(provider: string, accountId: string, decryptedCredential: string): Promise<ScanSnapshot> {
@@ -24,7 +24,15 @@ async function runProwlerScan(provider: string, accountId: string, decryptedCred
     });
 
     const stderr = await new Response(child.stderr).text();
-    const exitCode = await child.exited;
+
+    // Timeout para evitar que Prowler travado bloqueie o ciclo inteiro
+    const exitCode = await Promise.race([
+      child.exited,
+      new Promise<never>((_, reject) => setTimeout(() => {
+        child.kill();
+        reject(new Error(`Prowler scan timed out after ${PROWLER_TIMEOUT_MS}ms — process killed`));
+      }, PROWLER_TIMEOUT_MS)),
+    ]);
 
     // Prowler's own exit code 3 means "scan completed, some checks failed" - that's the whole
     // point of a CSPM scan (we WANT to see the failures), not an actual tool error. Only treat

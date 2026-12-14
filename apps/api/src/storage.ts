@@ -1,10 +1,18 @@
 import postgres from 'postgres';
 import { createHash } from 'node:crypto';
+import { hasOpenApiForTenant, isDocumentedForTenant } from './discovery';
 
 let sql: ReturnType<typeof postgres> | undefined;
 
+/**
+ * Escapes a value for embedding as a PostgreSQL JSON literal in raw SQL.
+ * Defense-in-depth: escapa backslashes PRIMEIRO (para que sequences como \'
+ * não bypass o escape de aspas), depois aspas simples.
+ * NOTA: Idealmente todos os call sites devem usar queries parametrizadas.
+ * Esta função é um stop-gap enquanto migramos para Drizzle ORM.
+ */
 function jsonLiteral(value: unknown) {
-  return JSON.stringify(value).replaceAll("'", "''");
+  return JSON.stringify(value).replaceAll('\\', '\\\\').replaceAll("'", "''");
 }
 
 function database() {
@@ -33,6 +41,9 @@ export type PersistedEndpoint = {
   statusCodes: Record<string, number>;
   documented: boolean;
   shadow: boolean;
+  responseShape?: Record<string, string>;
+  responseContentType?: string | null;
+  securityHeaders?: { present: string[]; missing: string[] } | null;
 };
 
 export type PersistedRequestLog = {
@@ -170,21 +181,20 @@ export async function persistEndpoints(tenantId: string, endpoints: PersistedEnd
   const client = database();
   if (!client || !tenantId) return false;
 
+  // Batch upsert — substitui N+1 queries (SELECT + INSERT/UPDATE por endpoint)
+  // por um único INSERT ... ON CONFLICT DO UPDATE por endpoint.
   for (const endpoint of endpoints) {
-    const existing = await client<{ id: string }[]>`
-      select id from endpoints where tenant_id = ${tenantId} and method = ${endpoint.method} and path = ${endpoint.path} limit 1
-    `;
-    if (existing[0]) {
-      await client.unsafe(
-        `update endpoints set count = $1, status_codes = '${jsonLiteral(endpoint.statusCodes)}'::jsonb, documented = $2, shadow = $3, updated_at = now() where id = $4`,
-        [endpoint.count, endpoint.documented, endpoint.shadow, existing[0].id],
-      );
-    } else {
-      await client.unsafe(
-        `insert into endpoints (tenant_id, method, path, count, status_codes, documented, shadow) values ($1, $2, $3, $4, '${jsonLiteral(endpoint.statusCodes)}'::jsonb, $5, $6)`,
-        [tenantId, endpoint.method, endpoint.path, endpoint.count, endpoint.documented, endpoint.shadow],
-      );
-    }
+    await client.unsafe(
+      `insert into endpoints (tenant_id, method, path, count, status_codes, documented, shadow)
+       values ($1, $2, $3, $4, '${jsonLiteral(endpoint.statusCodes)}'::jsonb, $5, $6)
+       on conflict (tenant_id, method, path) do update set
+         count = excluded.count,
+         status_codes = excluded.status_codes,
+         documented = excluded.documented,
+         shadow = excluded.shadow,
+         updated_at = now()`,
+      [tenantId, endpoint.method, endpoint.path, endpoint.count, endpoint.documented, endpoint.shadow],
+    );
   }
   return true;
 }
@@ -193,19 +203,20 @@ export async function listPersistedEndpoints(tenantId: string): Promise<Persiste
   const client = database();
   if (!client) return undefined;
   return client<PersistedEndpoint[]>`
-    select method, path, count, status_codes as "statusCodes", documented, shadow
+    select method, path, count, status_codes as "statusCodes", documented, shadow,
+      response_shape as "responseShape", response_content_type as "responseContentType", security_headers as "securityHeaders"
     from endpoints where tenant_id = ${tenantId}
     order by path asc, method asc
   `;
 }
 
-export async function listPersistedLogs(tenantId: string): Promise<PersistedRequestLog[] | undefined> {
+export async function listPersistedLogs(tenantId: string, limit = 1000, offset = 0): Promise<PersistedRequestLog[] | undefined> {
   const client = database();
   if (!client) return undefined;
   return client<PersistedRequestLog[]>`
     select id, method, path, status, remote_ip as "remoteIp", blocked, reason, created_at as "timestamp"
     from logs where tenant_id = ${tenantId}
-    order by created_at desc limit 1000
+    order by created_at desc limit ${limit} offset ${offset}
   `;
 }
 
@@ -222,6 +233,10 @@ export async function getPersistedDiscoveryStats(tenantId: string) {
     from endpoints where tenant_id = ${tenantId}
   `;
   const config = await getPersistedConfig(tenantId);
+  // surfaceBadgeEnabled controls whether the nav shows the Shadow-API counter badge - a
+  // tenant preference, off by default (see dashboard layout/surface page).
+  const tenant = await getTenant(tenantId);
+  const surfaceBadgeEnabled = tenant?.settings?.surfaceBadgeEnabled === true;
   return {
     totalRequests: requestStats?.totalRequests ?? 0,
     blockedRequests: requestStats?.blockedRequests ?? 0,
@@ -229,6 +244,7 @@ export async function getPersistedDiscoveryStats(tenantId: string) {
     mode: config?.mode ?? 'monitor',
     discoveredEndpoints: endpointStats?.discoveredEndpoints ?? 0,
     shadowApis: endpointStats?.shadowApis ?? 0,
+    surfaceBadgeEnabled,
   };
 }
 
@@ -518,6 +534,8 @@ export type EdgeRouteEndpointHint = {
   path: string;
   documented: boolean;
   responseShape: Record<string, string>;
+  responseContentType?: string | null;
+  securityHeaders?: { present: string[]; missing: string[] } | null;
 };
 
 export type EdgeRoute = {
@@ -576,7 +594,8 @@ export async function listActiveRoutes(): Promise<EdgeRoute[]> {
 
   const tenantIds = [...new Set(routes.map((route) => route.tenantId))];
   const endpointRows = await client<Array<EdgeRouteEndpointHint & { tenantId: string }>>`
-    select tenant_id as "tenantId", method, path, documented, response_shape as "responseShape"
+    select tenant_id as "tenantId", method, path, documented, response_shape as "responseShape",
+      response_content_type as "responseContentType", security_headers as "securityHeaders"
     from endpoints
     where tenant_id = any(${tenantIds})
     order by count desc
@@ -585,7 +604,7 @@ export async function listActiveRoutes(): Promise<EdgeRoute[]> {
   for (const row of endpointRows) {
     const list = endpointsByTenant.get(row.tenantId) ?? [];
     if (list.length < MAX_KNOWN_ENDPOINTS_PER_TENANT) {
-      list.push({ method: row.method, path: row.path, documented: row.documented, responseShape: row.responseShape });
+      list.push({ method: row.method, path: row.path, documented: row.documented, responseShape: row.responseShape, responseContentType: row.responseContentType, securityHeaders: row.securityHeaders });
       endpointsByTenant.set(row.tenantId, list);
     }
   }
@@ -672,6 +691,28 @@ export async function recordHoneytokenEvent(token: string, tenantId: string): Pr
   return rows[0]?.isFirst ?? true;
 }
 
+export type PersistedHoneypotHit = {
+  method: string;
+  path: string;
+  status: number;
+  remoteIp: string | null;
+  reason: string | null;
+  timestamp: string;
+};
+
+/** Honeypot/block activity for a tenant: requests that hit the decoy or were blocked by IP. */
+export async function listHoneypotHits(tenantId: string, limit = 50): Promise<PersistedHoneypotHit[]> {
+  const client = database();
+  if (!client) return [];
+  return client<PersistedHoneypotHit[]>`
+    select method, path, status, remote_ip as "remoteIp", reason, created_at as "timestamp"
+    from logs
+    where tenant_id = ${tenantId} and (reason = 'honeypot' or reason = 'ip_blocked')
+    order by created_at desc
+    limit ${limit}
+  `;
+}
+
 export type PersistedTenant = {
   id: string;
   name: string;
@@ -713,6 +754,21 @@ export async function updateTenantSettings(tenantId: string, settings: Record<st
   const [row] = await client.unsafe<PersistedTenant[]>(
     `update tenants set settings = '${jsonLiteral(settings)}'::jsonb, updated_at = now() where id = $1 returning ${TENANT_COLUMNS}`,
     [tenantId],
+  );
+  return row;
+}
+
+export async function updateTenantCompanyData(tenantId: string, data: { legalName?: string | null; country?: string | null; documentType?: string | null }): Promise<PersistedTenant | undefined> {
+  const client = database();
+  if (!client) return undefined;
+  const sets: string[] = ['updated_at = now()'];
+  const params: unknown[] = [tenantId];
+  if (data.legalName !== undefined) { sets.push('legal_name = $' + (params.length + 1)); params.push(data.legalName || null); }
+  if (data.country !== undefined) { sets.push('country = $' + (params.length + 1)); params.push(data.country || 'BR'); }
+  if (data.documentType !== undefined) { sets.push('document_type = $' + (params.length + 1)); params.push(data.documentType || null); }
+  const [row] = await client.unsafe<PersistedTenant[]>(
+    `update tenants set ${sets.join(', ')} where id = $1 returning ${TENANT_COLUMNS}`,
+    params as Parameters<typeof client.unsafe>[1],
   );
   return row;
 }
@@ -1129,26 +1185,44 @@ export async function listWorkerHeartbeats(): Promise<WorkerHeartbeat[]> {
  * Tenant-scoped upsert used by the fleet log-ingestion path (apps/durtwall serves many tenants at
  * once, so the global in-memory aggregation in discovery.ts - which predates multi-tenancy and is
  * left as-is for the single-tenant/no-DB fallback path - can't be used here without leaking counts
- * across tenants). Shadow/documented classification isn't tenant-scoped anywhere yet (the OpenAPI
- * comparison in discovery.ts is also global), so this always records `documented: false, shadow: false`
- * rather than guess - a false "shadow API" alert is worse than a missed one. Tracked as backlog.
+ * across tenants).
+ *
+ * Classification (documented vs shadow) is a combination of two signals:
+ *   1. OpenAPI contract (if the tenant uploaded one, via discovery.ts's isDocumentedForTenant) -
+ *      the strongest signal, since it reflects the team's own contract.
+ *   2. Usage inference - if an endpoint is hit often enough (>= MIN_OBSERVED_COUNT), it is
+ *      clearly part of the real application's traffic, so it's treated as documented even
+ *      without a contract. Low-traffic endpoints without a contract stay shadow. The contract
+ *      wins when present (a frequently-hit undocumented endpoint with a contract is still
+ *      shadow - that's the point of the contract).
  */
-export async function recordObservedEndpoint(tenantId: string, method: string, path: string, statusCode: number) {
+const MIN_OBSERVED_COUNT = 3;
+
+export async function recordObservedEndpoint(tenantId: string, method: string, path: string, statusCode: number, responseShape?: Record<string, string>, contentType?: string, securityHeaders?: { present: string[]; missing: string[] }) {
   const client = database();
   if (!client || !tenantId) return false;
-  const [existing] = await client<{ id: string; statusCodes: Record<string, number> }[]>`
-    select id, status_codes as "statusCodes" from endpoints where tenant_id = ${tenantId} and method = ${method} and path = ${path} limit 1
+  const [existing] = await client<{ id: string; statusCodes: Record<string, number>; count: number }[]>`
+    select id, status_codes as "statusCodes", count from endpoints where tenant_id = ${tenantId} and method = ${method} and path = ${path} limit 1
   `;
+  const nextCount = (existing?.count ?? 0) + 1;
+  const hasContract = hasOpenApiForTenant(tenantId);
+  const documented = hasContract ? isDocumentedForTenant(tenantId, method, path) : nextCount >= MIN_OBSERVED_COUNT;
+  const shadow = !documented;
   if (existing) {
     const statusCodes = { ...existing.statusCodes, [String(statusCode)]: (existing.statusCodes[String(statusCode)] ?? 0) + 1 };
+    // Update shape/headers only when the caller provides new data (avoid overwriting a rich shape
+    // with a nil one from a request that didn't carry it - e.g. the non-fleet legacy path).
+    const shapeUpdates = responseShape ? `, response_shape = '${jsonLiteral(responseShape)}'::jsonb` : '';
+    const ctUpdates = contentType ? `, response_content_type = '${contentType.replace(/'/g, "''")}'` : '';
+    const shUpdates = securityHeaders ? `, security_headers = '${jsonLiteral(securityHeaders)}'::jsonb` : '';
     await client.unsafe(
-      `update endpoints set count = count + 1, status_codes = '${jsonLiteral(statusCodes)}'::jsonb, updated_at = now() where id = $1`,
-      [existing.id],
+      `update endpoints set count = $1, status_codes = '${jsonLiteral(statusCodes)}'::jsonb, documented = $2, shadow = $3${shapeUpdates}${ctUpdates}${shUpdates}, updated_at = now() where id = $4`,
+      [nextCount, documented, shadow, existing.id],
     );
   } else {
     await client.unsafe(
-      `insert into endpoints (tenant_id, method, path, count, status_codes, documented, shadow) values ($1, $2, $3, 1, '${jsonLiteral({ [String(statusCode)]: 1 })}'::jsonb, false, false)`,
-      [tenantId, method, path],
+      `insert into endpoints (tenant_id, method, path, count, status_codes, documented, shadow, response_shape, response_content_type, security_headers) values ($1, $2, $3, $4, '${jsonLiteral({ [String(statusCode)]: 1 })}'::jsonb, $5, $6, '${jsonLiteral(responseShape ?? {})}'::jsonb, $7, '${jsonLiteral(securityHeaders ?? null)}'::jsonb)`,
+      [tenantId, method, path, nextCount, documented, shadow, contentType ?? null],
     );
   }
   return true;

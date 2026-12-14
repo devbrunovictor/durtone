@@ -83,7 +83,9 @@ export const logs = pgTable('logs', {
   blocked: boolean('blocked').default(false).notNull(),
   reason: varchar('reason', { length: 120 }),
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
-});
+}, (table) => ({
+  tenantCreatedIdx: index('logs_tenant_created_idx').on(table.tenantId, table.createdAt),
+}));
 
 export const endpoints = pgTable('endpoints', {
   id: uuid('id').defaultRandom().primaryKey(),
@@ -98,6 +100,12 @@ export const endpoints = pgTable('endpoints', {
   // {"id":"string","email":"string"}), usado pelo honeypot dinamico do DurtWall pra fabricar
   // respostas falsas com o mesmo formato do endpoint real, sem nunca proxyar pro upstream.
   responseShape: jsonb('response_shape').$type<Record<string, string>>().default({}).notNull(),
+  // Content-Type real da resposta desse endpoint (ex.: "application/json"), capturado pelo
+  // DurtWall no caminho normal do proxy - o honeypot usa o mesmo Content-Type da resposta real.
+  responseContentType: text('response_content_type'),
+  // Security headers presentes/ausentes na resposta real ({"present":[...],"missing":[...]}),
+  // capturados pelo DurtWall - permite ao DurtShield mostrar gaps de hardening por endpoint.
+  securityHeaders: jsonb('security_headers').$type<{ present: string[]; missing: string[] } | null>(),
   ...timestamps,
 }, (table) => ({
   tenantMethodPathUnique: uniqueIndex('endpoints_tenant_method_path_unique').on(table.tenantId, table.method, table.path),
@@ -137,7 +145,9 @@ export const alerts = pgTable('alerts', {
   severity: varchar('severity', { length: 16 }).notNull(),
   payload: jsonb('payload').$type<Record<string, unknown>>().default({}).notNull(),
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
-});
+}, (table) => ({
+  tenantCreatedIdx: index('alerts_tenant_created_idx').on(table.tenantId, table.createdAt),
+}));
 
 export const scans = pgTable('scans', {
   id: uuid('id').defaultRandom().primaryKey(),

@@ -268,7 +268,7 @@ func (server *proxyServer) ServeHTTP(writer http.ResponseWriter, request *http.R
 			writer.WriteHeader(http.StatusOK)
 			return
 		}
-		server.logger.request(route.tenantID, request, status, elapsedMilliseconds(started), true, fmt.Sprintf("waf:rule_%d", interruption.RuleID))
+		server.logger.request(route.tenantID, request, status, elapsedMilliseconds(started), true, wafReason(interruption))
 		writeJSONError(writer, status, "request blocked by DurtWall")
 		return
 	}
@@ -285,12 +285,21 @@ func (server *proxyServer) ServeHTTP(writer http.ResponseWriter, request *http.R
 			buffer.header.Set("Content-Length", strconv.Itoa(len(body)))
 		}
 		buffer.flushTo(writer)
-		server.logger.request(route.tenantID, request, buffer.status, elapsedMilliseconds(started), interruption != nil, reasonFor(interruption))
+		// blocked=false here even when interruption!=nil (mode=="monitor") because the request
+		// was forwarded to the upstream - by definition it was not blocked. The reason field
+		// still carries the WAF rule ID (waf_monitor:rule_N) for diagnosis.
+		server.logger.request(route.tenantID, request, buffer.status, elapsedMilliseconds(started), false, reasonFor(interruption))
 		return
 	}
-	statusWriter := &responseStatusWriter{ResponseWriter: writer}
-	route.proxy.ServeHTTP(statusWriter, request)
-	server.logger.request(route.tenantID, request, statusWriter.status(), elapsedMilliseconds(started), interruption != nil, reasonFor(interruption))
+	// The normal passthrough path captures the upstream response (status, content-type, security
+	// headers, small-JSON shape) while still streaming it to the client - the captured metadata
+	// ships with the request log so DurtShield learns the real surface (and the honeypot can
+	// mirror it). responseCapture forwards everything, so the client sees an identical response.
+	capture := newResponseCapture(writer)
+	route.proxy.ServeHTTP(capture, request)
+	// Same logic: blocked=false because the request reached the upstream - a WAF match in
+	// monitor mode is logged via reasonFor (waf_monitor:rule_N), not as a blocked request.
+	server.logger.requestWithCapture(route.tenantID, request, capture.status, elapsedMilliseconds(started), false, reasonFor(interruption), capture.responseShape(), capture.contentType, capture.securityHeadersReport())
 }
 
 func elapsedMilliseconds(started time.Time) int { return int(time.Since(started) / time.Millisecond) }
@@ -303,6 +312,19 @@ func reasonFor(interruption *types.Interruption) string {
 		return fmt.Sprintf("waf_monitor:rule_%d", interruption.RuleID)
 	}
 	return ""
+}
+
+// wafReason formats the blocking reason with the rule ID and, when present, the interruption
+// Data (the rule's logdata - e.g. CRS rule 200002's reqbody_error_msg) so body-parse failures
+// are self-diagnosing from the request log alone.
+func wafReason(interruption *types.Interruption) string {
+	if interruption == nil {
+		return ""
+	}
+	if interruption.Data != "" {
+		return fmt.Sprintf("waf:rule_%d: %s", interruption.RuleID, interruption.Data)
+	}
+	return fmt.Sprintf("waf:rule_%d", interruption.RuleID)
 }
 
 type responseStatusWriter struct {

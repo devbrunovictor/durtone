@@ -10,11 +10,14 @@ const ACTIVITY_EVENTS = ["mousemove", "keydown", "click", "scroll", "touchstart"
  * por inatividade. */
 export function useIdleLogout(onIdle: () => void) {
   const timerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  // Usa ref para estabilizar o callback — evita recriar event listeners a cada render
+  const onIdleRef = useRef(onIdle);
+  onIdleRef.current = onIdle;
 
   useEffect(() => {
     function resetTimer() {
       if (timerRef.current) clearTimeout(timerRef.current);
-      timerRef.current = setTimeout(onIdle, IDLE_TIMEOUT_MS);
+      timerRef.current = setTimeout(() => onIdleRef.current(), IDLE_TIMEOUT_MS);
     }
 
     resetTimer();
@@ -24,5 +27,5 @@ export function useIdleLogout(onIdle: () => void) {
       if (timerRef.current) clearTimeout(timerRef.current);
       for (const event of ACTIVITY_EVENTS) window.removeEventListener(event, resetTimer);
     };
-  }, [onIdle]);
+  }, []);
 }

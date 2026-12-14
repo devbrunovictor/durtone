@@ -2,7 +2,7 @@
 
 import { useEffect, useRef, useState } from "react";
 import Link from "next/link";
-import { ChevronDown, ChevronLeft, ChevronUp, FileSearch, HelpCircle, RefreshCw } from "lucide-react";
+import { ChevronDown, ChevronLeft, ChevronUp, FileSearch, HelpCircle, Maximize2, Minimize2, RefreshCw } from "lucide-react";
 import { requestRefresh } from "@/lib/refresh-bus";
 
 export function EmptyState({ label }: { label: string }) {
@@ -82,4 +82,77 @@ export function RefreshButton({ loading }: { loading: boolean }) {
   return <button className="icon-button" onClick={requestRefresh} disabled={loading} aria-label="Atualizar dados">
     <RefreshCw size={17} className={loading ? "spin" : ""} />
   </button>;
+}
+
+// --- Modal ---
+
+/**
+ * Modal overlay with backdrop, optional loading state, expand/collapse toggle,
+ * and close-on-escape. `open` controls visibility, `onClose` is called when the
+ * user clicks the backdrop or Escape. `loading` shows a loading indicator inside
+ * the modal instead of children. `wide` starts expanded; the user can toggle.
+ */
+export function Modal({ open, onClose, title, loading = false, children, wide = false }: { open: boolean; onClose: () => void; title: string; loading?: boolean; children: React.ReactNode; wide?: boolean }) {
+  const ref = useRef<HTMLDivElement>(null);
+  const [expanded, setExpanded] = useState(wide);
+  useEffect(() => {
+    if (!open) return;
+    function handleKey(event: KeyboardEvent) { if (event.key === 'Escape') onClose(); }
+    document.addEventListener('keydown', handleKey);
+    return () => document.removeEventListener('keydown', handleKey);
+  }, [open, onClose]);
+
+  if (!open) return null;
+
+  return <div className="modal-backdrop" onClick={onClose}>
+    <div className={`modal-panel ${expanded ? 'modal-wide' : ''}`} ref={ref} onClick={(event) => event.stopPropagation()}>
+      <div className="modal-header">
+        <strong>{title}</strong>
+        <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
+          <button className="icon-button" onClick={() => setExpanded((value) => !value)} aria-label={expanded ? "Recolher" : "Expandir"} title={expanded ? "Recolher modal" : "Expandir modal"}>
+            {expanded ? <Minimize2 size={15} /> : <Maximize2 size={15} />}
+          </button>
+          <button className="icon-button" onClick={onClose} aria-label="Fechar">&times;</button>
+        </div>
+      </div>
+      <div className="modal-body">
+        {loading ? <div className="loader-line" /> : children}
+      </div>
+    </div>
+  </div>;
+}
+
+// --- HelpModal ---
+
+/**
+ * A small "?" button that opens a modal with the given help text. Every help callout on the
+ * dashboard should use this instead of the inline HelpCallout component - keeps the UI clean
+ * and the explanation accessible on demand.
+ */
+export function HelpModal({ title, children }: { title: string; children: React.ReactNode }) {
+  const [open, setOpen] = useState(false);
+  return <>
+    <button className="help-button" onClick={() => setOpen(true)} aria-label="Ajuda" title={title}>
+      <HelpCircle size={14} />
+    </button>
+    <Modal open={open} onClose={() => setOpen(false)} title={title}>
+      <div className="help-modal-content">{children}</div>
+    </Modal>
+  </>;
+}
+
+// --- Pagination ---
+
+export function Pagination({ page, totalPages, onChange }: { page: number; totalPages: number; onChange: (page: number) => void }) {
+  if (totalPages <= 1) return null;
+  const pages: number[] = [];
+  const start = Math.max(1, page - 1);
+  const end = Math.min(totalPages, page + 1);
+  for (let i = start; i <= end; i++) pages.push(i);
+
+  return <div className="pagination">
+    <button className="pagination-button" disabled={page <= 1} onClick={() => onChange(page - 1)}>Anterior</button>
+    {pages.map((p) => <button key={p} className={`pagination-button ${p === page ? 'active' : ''}`} onClick={() => onChange(p)}>{p}</button>)}
+    <button className="pagination-button" disabled={page >= totalPages} onClick={() => onChange(page + 1)}>Próximo</button>
+  </div>;
 }

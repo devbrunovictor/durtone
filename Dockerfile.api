@@ -7,6 +7,9 @@ WORKDIR /repo
 COPY . .
 RUN bun install --frozen-lockfile --production
 
+# Roda como non-root para minimizar superfície de ataque
+USER bun
+
 ENV NODE_ENV=production
 WORKDIR /repo/apps/api
 

@@ -34,6 +34,126 @@ func honeytokenValueFor(tenantID string) string {
 	return honeytokenHeader + "." + payload + ".invalid"
 }
 
+// responseCapture wraps the real ResponseWriter: it forwards every byte to the client while
+// also capturing the status, Content-Type, security headers present/missing, and (for small
+// JSON bodies) the top-level field→type shape. The normal proxy path routes through it so
+// DurtShield learns what endpoints actually look like - the honeypot then mirrors the real
+// shape instead of returning a generic decoy.
+type responseCapture struct {
+	http.ResponseWriter
+	status      int
+	body        []byte
+	overLimit   bool
+	shapeLimit  int
+	contentType string
+	header      http.Header
+}
+
+const defaultShapeLimit = 64 * 1024 // only buffer small JSON bodies for shape extraction
+
+// securityHeaderNames are the response security headers a well-configured API should send.
+// Logging which are present/missing per endpoint lets DurtShield surface configuration gaps
+// without buffering bodies.
+var securityHeaderNames = []string{
+	"X-Frame-Options",
+	"Content-Security-Policy",
+	"Strict-Transport-Security",
+	"X-Content-Type-Options",
+	"Referrer-Policy",
+	"Permissions-Policy",
+}
+
+func newResponseCapture(writer http.ResponseWriter) *responseCapture {
+	return &responseCapture{ResponseWriter: writer, header: make(http.Header), shapeLimit: defaultShapeLimit}
+}
+
+func (c *responseCapture) Header() http.Header { return c.header }
+
+func (c *responseCapture) WriteHeader(status int) {
+	if c.status == 0 {
+		c.status = status
+	}
+	c.ResponseWriter.WriteHeader(status)
+}
+
+func (c *responseCapture) Write(b []byte) (int, error) {
+	if c.status == 0 {
+		c.status = http.StatusOK
+	}
+	if c.contentType == "" {
+		c.contentType = c.header.Get("Content-Type")
+		if c.contentType == "" {
+			c.contentType = c.ResponseWriter.Header().Get("Content-Type")
+		}
+	}
+	// Only buffer up to the shape limit; past it we stop sampling (the real body still flows to
+	// the client via the embedded writer - this is a capture, not a proxy replacement).
+	if !c.overLimit && len(c.body)+len(b) <= c.shapeLimit {
+		c.body = append(c.body, b...)
+	} else {
+		c.overLimit = true
+	}
+	return c.ResponseWriter.Write(b)
+}
+
+// responseShape extracts the top-level field→type map from a captured JSON body, if the body is
+// small enough and valid JSON. Returns nil otherwise (non-JSON, oversized, or unparseable).
+func (c *responseCapture) responseShape() map[string]string {
+	if c.overLimit || len(c.body) == 0 || !json.Valid(c.body) {
+		return nil
+	}
+	var doc map[string]json.RawMessage
+	if err := json.Unmarshal(c.body, &doc); err != nil {
+		return nil
+	}
+	shape := make(map[string]string, len(doc))
+	for key, raw := range doc {
+		shape[key] = jsonShapeType(raw)
+	}
+	return shape
+}
+
+// jsonShapeType maps a raw JSON value to its coarse type for the endpoint's response_shape.
+func jsonShapeType(raw json.RawMessage) string {
+	trimmed := strings.TrimSpace(string(raw))
+	if len(trimmed) == 0 {
+		return "string"
+	}
+	switch trimmed[0] {
+	case '{':
+		return "object"
+	case '[':
+		return "array"
+	case '"':
+		return "string"
+	case 't', 'f':
+		return "boolean"
+	default:
+		return "number"
+	}
+}
+
+// securityHeadersReport returns the present and missing security headers for this response.
+func (c *responseCapture) securityHeadersReport() map[string][]string {
+	present := []string{}
+	missing := []string{}
+	for _, name := range securityHeaderNames {
+		found := false
+		for key := range c.header {
+			if strings.EqualFold(key, name) {
+				found = true
+				break
+			}
+		}
+		if found {
+			present = append(present, name)
+		} else {
+			missing = append(missing, name)
+		}
+	}
+	return map[string][]string{"present": present, "missing": missing}
+}
+
 // honeytokenValueForRoute prefers a bait token shaped like the tenant's own real credentials
 // (route.shapeProfile, built from legitimate traffic - see shape.go) over the fixed generic
 // fake-JWT shape. Falls back to honeytokenValueFor whenever no real shape has been observed yet
@@ -259,6 +379,10 @@ type bufferedResponseWriter struct {
 	body   []byte
 }
 
+// maxHoneypotBodySize limita o buffer de respostas do honeypot para evitar OOM
+// com endpoints de download ou streaming. Respostas maiores são truncadas.
+const maxHoneypotBodySize = 1 * 1024 * 1024 // 1 MB
+
 func newBufferedResponseWriter() *bufferedResponseWriter {
 	return &bufferedResponseWriter{header: make(http.Header)}
 }
@@ -271,6 +395,14 @@ func (writer *bufferedResponseWriter) WriteHeader(status int) {
 func (writer *bufferedResponseWriter) Write(body []byte) (int, error) {
 	if writer.status == 0 {
 		writer.status = http.StatusOK
+	}
+	// Limita o tamanho do buffer para evitar OOM
+	remaining := maxHoneypotBodySize - len(writer.body)
+	if remaining <= 0 {
+		return len(body), nil // descarta corpo extra
+	}
+	if len(body) > remaining {
+		body = body[:remaining]
 	}
 	writer.body = append(writer.body, body...)
 	return len(body), nil

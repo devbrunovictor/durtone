@@ -23,6 +23,14 @@ type remoteEndpointHint struct {
 	// still never proxying to the real upstream. Empty until apps/api's discovery pipeline has
 	// sampled at least one real response for this endpoint.
 	ResponseShape map[string]string `json:"responseShape"`
+	// ResponseContentType is the Content-Type the real endpoint answers with (e.g.
+	// "application/json"), captured by responseCapture - the honeypot mirrors it so the decoy
+	// looks like the real response. Empty until at least one real response was sampled.
+	ResponseContentType string `json:"responseContentType"`
+	// SecurityHeaders are which standard security headers the real response carried (present) and
+	// which it lacked (missing), captured by responseCapture - lets DurtShield surface hardening
+	// gaps per endpoint. Nil until a real response was sampled.
+	SecurityHeaders map[string][]string `json:"securityHeaders"`
 }
 
 // honeypotTemplate is an admin-authored fixed decoy response (dashboard "Decepção" tab, static
@@ -185,7 +193,7 @@ func (server *proxyServer) applyRoutingTable(remoteRoutes []remoteRoute) (int, m
 		}
 		knownEndpoints := make([]knownEndpoint, 0, len(remote.KnownEndpoints))
 		for _, hint := range remote.KnownEndpoints {
-			knownEndpoints = append(knownEndpoints, knownEndpoint{method: hint.Method, path: hint.Path, documented: hint.Documented, responseShape: hint.ResponseShape})
+			knownEndpoints = append(knownEndpoints, knownEndpoint{method: hint.Method, path: hint.Path, documented: hint.Documented, responseShape: hint.ResponseShape, responseContentType: hint.ResponseContentType, securityHeaders: hint.SecurityHeaders})
 		}
 		blockedIPs := make(map[string]struct{}, len(remote.BlockedIPs))
 		for _, ip := range remote.BlockedIPs {

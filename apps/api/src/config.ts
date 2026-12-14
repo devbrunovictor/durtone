@@ -9,7 +9,22 @@ export const configSchema = z.object({
   // can save custom rules alone before ever configuring an upstream - the two are independent
   // concerns sharing one PUT endpoint/table row. DurtWall itself already skips routing for any
   // tenant whose upstream doesn't parse as a real URL, empty string included.
-  upstream: z.string().url().or(z.literal('')),
+  upstream: z.string().url().or(z.literal('')).refine((val) => {
+    if (!val) return true;
+    // Previne self-proxy loop: upstream não pode apontar para o próprio DurtOne
+    try {
+      const url = new URL(val);
+      const hostname = url.hostname.toLowerCase();
+      const blockedHosts = ['localhost', '127.0.0.1', '::1', '0.0.0.0'];
+      if (blockedHosts.includes(hostname)) return false;
+      // Bloqueia se a porta for a mesma do API (3000 por padrão)
+      const apiPort = Number(process.env.PORT ?? 3000);
+      if (url.port === String(apiPort) && (hostname === 'localhost' || hostname === '127.0.0.1')) return false;
+      return true;
+    } catch {
+      return false;
+    }
+  }, { message: 'upstream cannot point to the DurtOne API itself (self-proxy loop)'}),
   mode: z.enum(['block', 'monitor']),
   alertWebhookUrl: z.string().url().or(z.literal('')).optional(),
   customRules: z.string().max(MAX_CUSTOM_RULES_LENGTH).optional(),

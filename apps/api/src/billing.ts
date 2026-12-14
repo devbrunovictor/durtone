@@ -27,7 +27,7 @@ export const checkoutRequestSchema = z.object({
  * unrecognized shape (returns null instead) so an unexpected payload just gets ignored rather
  * than crashing the endpoint.
  */
-export function parseBillingWebhookEvent(payload: unknown): { event: string; tenantId: string; subscriptionId: string; status: string } | null {
+export function parseBillingWebhookEvent(payload: unknown): { event: string; tenantId: string; subscriptionId: string; status: string; currentPeriodEnd?: string | null } | null {
   if (!payload || typeof payload !== 'object') return null;
   const body = payload as Record<string, unknown>;
   const event = typeof body.event === 'string' ? body.event : typeof body.type === 'string' ? body.type : null;
@@ -35,8 +35,14 @@ export function parseBillingWebhookEvent(payload: unknown): { event: string; ten
   const tenantId = typeof data.externalId === 'string' ? data.externalId : null;
   const subscriptionId = typeof data.id === 'string' ? data.id : null;
   const status = typeof data.status === 'string' ? data.status : '';
+  // currentPeriodEnd pode vir como current_period_end, periodEnd, ou expiresAt
+  const currentPeriodEnd = typeof data.current_period_end === 'string' ? data.current_period_end
+    : typeof data.currentPeriodEnd === 'string' ? data.currentPeriodEnd
+    : typeof data.periodEnd === 'string' ? data.periodEnd
+    : typeof data.expiresAt === 'string' ? data.expiresAt
+    : null;
   if (!event || !tenantId || !subscriptionId) return null;
-  return { event, tenantId, subscriptionId, status };
+  return { event, tenantId, subscriptionId, status, currentPeriodEnd };
 }
 
 const EVENT_STATUS: Record<string, string> = {

@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
@@ -54,7 +55,24 @@ func (logger *requestLogger) close() error {
 }
 
 func (logger *requestLogger) request(tenantID string, request *http.Request, status, duration int, blocked bool, reason string) {
+	logger.requestWithCapture(tenantID, request, status, duration, blocked, reason, nil, "", nil)
+}
+
+// requestWithCapture is request plus the response-metadata captured by responseCapture on the
+// normal passthrough path: the endpoint's JSON response shape (field → type), its Content-Type,
+// and which standard security headers were present/missing. Shipped with the request log so
+// DurtShield can persist them on the endpoint - the honeypot then mirrors the real shape.
+func (logger *requestLogger) requestWithCapture(tenantID string, request *http.Request, status, duration int, blocked bool, reason string, responseShape map[string]string, contentType string, securityHeaders map[string][]string) {
 	event := map[string]interface{}{"tenantId": tenantID, "timestamp": time.Now().UTC().Format(time.RFC3339Nano), "method": request.Method, "path": request.URL.Path, "query": request.URL.RawQuery, "remote_ip": clientKey(request), "status": status, "duration_ms": duration, "blocked": blocked, "reason": reason}
+	if len(responseShape) > 0 {
+		event["response_shape"] = responseShape
+	}
+	if contentType != "" {
+		event["response_content_type"] = contentType
+	}
+	if len(securityHeaders) > 0 {
+		event["security_headers"] = securityHeaders
+	}
 	logger.logger.Info("request", "tenant_id", tenantID, "timestamp", event["timestamp"], "method", request.Method, "path", request.URL.Path, "query", request.URL.RawQuery, "remote_ip", clientKey(request), "status", status, "duration_ms", duration, "blocked", blocked, "reason", reason)
 	if logger.shipQueue != nil {
 		if payload, err := json.Marshal(event); err == nil {
@@ -71,7 +89,10 @@ func (logger *requestLogger) shipLoop() {
 	client := &http.Client{Timeout: 5 * time.Second}
 	for payload := range logger.shipQueue {
 		for attempt := 0; attempt < 3; attempt++ {
-			request, err := http.NewRequest(http.MethodPost, logger.controlPlaneURL+"/api/v1/ingest/logs", bytes.NewReader(append([]byte(`{"logs":[`), append(payload, []byte(`]}`)...)...)))
+			// Constrói o payload: {"logs":[<payload_json>]}
+			// payload já é um JSON object, wrapping no array mantém validade.
+			body := fmt.Sprintf(`{"logs":[%s]}`, string(payload))
+			request, err := http.NewRequest(http.MethodPost, logger.controlPlaneURL+"/api/v1/ingest/logs", bytes.NewReader([]byte(body)))
 			if err != nil {
 				break
 			}

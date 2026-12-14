@@ -5,7 +5,7 @@ FROM oven/bun:1 AS build
 WORKDIR /repo
 
 # NEXT_PUBLIC_* sao inlined no bundle do browser em build-time, nao dao pra trocar depois via
-# `environment:` do compose/Fly como as outras envs - precisam chegar aqui como build args.
+# `environment:` do compose como as outras envs - precisam chegar aqui como build args.
 ARG NEXT_PUBLIC_SUPABASE_URL
 ARG NEXT_PUBLIC_SUPABASE_ANON_KEY
 ARG NEXT_PUBLIC_API_URL=http://localhost:3000

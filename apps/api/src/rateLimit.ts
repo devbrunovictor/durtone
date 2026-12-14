@@ -31,14 +31,25 @@ export async function allowRequest(key: string) {
 
   const bucket = `durtone:ratelimit:${windowSeconds}:${key}`;
   if (redis instanceof UpstashRedis) {
-    const count = await redis.incr(bucket);
-    if (count === 1) await redis.expire(bucket, windowSeconds);
+    // Pipeline INCR+EXPIRE para atomicidade — evita race condition onde
+    // crash entre INCR e EXPIRE deixa key sem expiração.
+    const [count] = await redis.pipeline()
+      .incr(bucket)
+      .expire(bucket, windowSeconds)
+      .exec() as [number];
     return count <= maxRequests;
   }
 
   if (redis.status === 'wait') await redis.connect();
-  const count = await redis.incr(bucket);
-  if (count === 1) await redis.expire(bucket, windowSeconds);
+  // Lua script para atomicidade INCR+EXPIRE no ioredis
+  const luaScript = `
+    local count = redis.call('INCR', KEYS[1])
+    if count == 1 then
+      redis.call('EXPIRE', KEYS[1], ARGV[1])
+    end
+    return count
+  `;
+  const count = (await redis.eval(luaScript, 1, bucket, windowSeconds)) as number;
   return count <= maxRequests;
 }
 

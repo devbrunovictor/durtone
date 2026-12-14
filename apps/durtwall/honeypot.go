@@ -33,10 +33,12 @@ type honeypotStrategy interface {
 // knownEndpoint is DurtShield's discovery data for one tenant (apps/api's `endpoints` table),
 // synced into tenantRoute.knownEndpoints via the routing table poll (routing.go).
 type knownEndpoint struct {
-	method        string
-	path          string
-	documented    bool
-	responseShape map[string]string
+	method              string
+	path                string
+	documented          bool
+	responseShape       map[string]string
+	responseContentType string
+	securityHeaders     map[string][]string
 }
 
 // syntheticHoneypot fabricates a plausible response instead of running anything. It uses the
@@ -70,11 +72,24 @@ func (*syntheticHoneypot) Respond(_ context.Context, route *tenantRoute, request
 	}
 	status := syntheticStatusCode(request.Method, match)
 	body := syntheticBody(request, match)
-	if injected, ok := injectHoneytoken(body, "application/json", route); ok {
+	contentType := "application/json"
+	if match != nil && match.responseContentType != "" {
+		contentType = match.responseContentType
+	}
+	if injected, ok := injectHoneytoken(body, contentType, route); ok {
 		body = injected
 	}
 
-	writer.Header().Set("Content-Type", "application/json")
+	writer.Header().Set("Content-Type", contentType)
+	// Mirror the real endpoint's security headers so a scanner can't tell the decoy apart from
+	// the real API just by the response headers (e.g. a real API sends X-Content-Type-Options,
+	// and a decoy that doesn't is an instant tell). Only headers that actually exist on the real
+	// response are copied - never inventing headers the endpoint doesn't send.
+	if match != nil && len(match.securityHeaders) > 0 {
+		for _, name := range match.securityHeaders["present"] {
+			writer.Header().Set(name, "1")
+		}
+	}
 	writer.WriteHeader(status)
 	_, err := writer.Write(body)
 	return status, err

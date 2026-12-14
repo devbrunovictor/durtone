@@ -1,4 +1,4 @@
-# Stack local completa - roda os MESMOS Dockerfiles usados no deploy real (Fly.io), pra validar
+# Stack local completa - roda os MESMOS Dockerfiles usados no deploy real (docker-compose.oci.yml), pra validar
 # tudo antes de tocar em produção. Uso:
 #   1. cp .env.docker.example .env.docker  (preenche com as credenciais reais do Supabase)
 #   2. bun run docker:local
@@ -53,8 +53,8 @@ services:
       SUPABASE_URL: ${SUPABASE_URL}
       SUPABASE_ANON_KEY: ${SUPABASE_ANON_KEY}
       SUPABASE_SERVICE_ROLE_KEY: ${SUPABASE_SERVICE_ROLE_KEY}
-      CREDENTIAL_ENCRYPTION_KEY: "it/aTIaBbTtLR8OdC0+1eFNI6lz1FnlUkHUqUXJD1GQ="
-      EDGE_FLEET_TOKEN: "Vgtwso9PUPucKViB9V/LPTQGGVzpGNsrTb94Aa6zgsY="
+      CREDENTIAL_ENCRYPTION_KEY: ${CREDENTIAL_ENCRYPTION_KEY}
+      EDGE_FLEET_TOKEN: ${EDGE_FLEET_TOKEN}
     ports:
       - "3000:3000"
 
@@ -68,7 +68,7 @@ services:
     environment:
       NODE_ENV: "production"
       DATABASE_URL: "postgresql://postgres:durtone_dev_password@postgres:5432/durtone"
-      CREDENTIAL_ENCRYPTION_KEY: "it/aTIaBbTtLR8OdC0+1eFNI6lz1FnlUkHUqUXJD1GQ="
+      CREDENTIAL_ENCRYPTION_KEY: ${CREDENTIAL_ENCRYPTION_KEY}
       DURTGUARDIAN_INTERVAL_MS: "60000"
 
   durtscope:
@@ -81,7 +81,7 @@ services:
     environment:
       NODE_ENV: "production"
       DATABASE_URL: "postgresql://postgres:durtone_dev_password@postgres:5432/durtone"
-      CREDENTIAL_ENCRYPTION_KEY: "it/aTIaBbTtLR8OdC0+1eFNI6lz1FnlUkHUqUXJD1GQ="
+      CREDENTIAL_ENCRYPTION_KEY: ${CREDENTIAL_ENCRYPTION_KEY}
       DURTSCOPE_INTERVAL_MS: "60000"
 
   durtwall:
@@ -93,7 +93,7 @@ services:
     environment:
       PORT: "8080"
       DURTWALL_CONTROL_PLANE_URL: "http://api:3000"
-      DURTWALL_FLEET_TOKEN: "Vgtwso9PUPucKViB9V/LPTQGGVzpGNsrTb94Aa6zgsY="
+      DURTWALL_FLEET_TOKEN: ${EDGE_FLEET_TOKEN}
     ports:
       # host 18080, nao 8080 - porta 8080 pode ja estar em uso por outro processo local
       - "18080:8080"

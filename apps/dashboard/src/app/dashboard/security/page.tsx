@@ -8,7 +8,7 @@ import { useDashboardShell } from "@/components/dashboard-shell-context";
 import { EmptyState, Metric, SectionHeading } from "@/components/dashboard-ui";
 
 type SecurityScore = { score: number; configured: boolean; components: { waf: number; cspm: number; itdr: number }; weights: { waf: number; cspm: number; itdr: number } };
-type CorrelationResult = { action: string; matches?: Array<{ name: string }>; attack?: { path?: string; remoteIp?: string }; change?: { resource?: string; kind?: string } };
+type CorrelationResult = { action: string; matches?: Array<{ name: string }>; attack?: { path?: string; remoteIp?: string }; change?: { resource?: string; kind?: string }; blockedIp?: { isBlocked: boolean; reason?: string | null } | null };
 type Correlation = { id: string; source: string; result: CorrelationResult; createdAt: string };
 
 function describeCorrelation(correlation: Correlation) {
@@ -16,6 +16,19 @@ function describeCorrelation(correlation: Correlation) {
   if (result.attack) return { detail: `${result.attack.remoteIp ?? "IP desconhecido"} → ${result.attack.path ?? ""}`, origin: "DurtWall" };
   if (result.change) return { detail: `${result.change.resource ?? "recurso"} (${result.change.kind ?? "changed"})`, origin: "DurtGuardian" };
   return { detail: "—", origin: correlation.source };
+}
+
+// Traduz a ação de correlação (inglesa no engine) pro dashboard - "observe" significa que o IP
+// atacante não bateu com nenhuma identidade conhecida (ex.: nenhum provedor DurtScope conectado),
+// então nada foi revogado. O contexto blockedIp esclarece que o IP já era conhecido-malicioso.
+function describeAction(action: string, blockedIp?: CorrelationResult["blockedIp"]): { label: string; tag: "shadow" | "documented" | "pending" } {
+  if (blockedIp?.isBlocked) return { label: `IP bloqueado (${blockedIp.reason ?? "honeypot"})`, tag: "shadow" };
+  switch (action) {
+    case "revoke-active-matches": return { label: "Revogar identidades", tag: "shadow" };
+    case "audit-identity": return { label: "Auditar identidade", tag: "shadow" };
+    case "unattributed-change": return { label: "Mudança sem dono", tag: "pending" };
+    default: return { label: "Observação (sem match)", tag: "documented" };
+  }
 }
 
 export default function SecurityPage() {
@@ -62,9 +75,10 @@ export default function SecurityPage() {
       {correlations.length ? correlations.map((correlation) => {
         const { detail, origin } = describeCorrelation(correlation);
         const matches = correlation.result.matches ?? [];
+        const action = describeAction(correlation.result.action, correlation.result.blockedIp);
         return <div className="table-row" key={correlation.id}>
           <div className="event-main"><strong>{origin}</strong><code>{detail}</code></div>
-          <span className={correlation.result.action.startsWith("revoke") || correlation.result.action === "audit-identity" ? "status-tag shadow" : "status-tag"}>{correlation.result.action}</span>
+          <span className={`status-tag ${action.tag}`}>{action.label}</span>
           <span>{matches.length ? matches.map((match) => match.name).join(", ") : "—"}</span>
           <time>{new Date(correlation.createdAt).toLocaleString("pt-BR")}</time>
         </div>;

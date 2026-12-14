@@ -7,7 +7,7 @@ import { useEditableResource } from "@/hooks/use-editable-resource";
 import { DEFAULT_REFRESH_INTERVALS, mergeRefreshIntervals, type RefreshIntervalKey } from "@/components/dashboard-shell-context";
 import { EmptyState, SectionHeading } from "@/components/dashboard-ui";
 
-type Tenant = { id: string; name: string; slug: string; createdAt: string; settings: { refreshIntervals?: Partial<Record<RefreshIntervalKey, number>> } };
+type Tenant = { id: string; name: string; slug: string; country: string; legalName?: string | null; documentType?: string | null; createdAt: string; settings: { refreshIntervals?: Partial<Record<RefreshIntervalKey, number>> } };
 
 const REFRESH_LABELS: Record<RefreshIntervalKey, string> = {
   stats: "Visão geral",
@@ -22,7 +22,7 @@ const REFRESH_LABELS: Record<RefreshIntervalKey, string> = {
 export default function TenantSettingsPage() {
   const resource = useEditableResource<Tenant>({
     fetcher: () => apiGet<Tenant>("/api/v1/tenant"),
-    saver: (value) => apiPut<Tenant>("/api/v1/tenant", { name: value.name, refreshIntervals: value.settings.refreshIntervals }),
+    saver: (value) => apiPut<Tenant>("/api/v1/tenant", { name: value.name, legalName: value.legalName, country: value.country, documentType: value.documentType, refreshIntervals: value.settings.refreshIntervals }),
   });
   const { value: tenant, dirty, status, error, update, discard, save } = resource;
 
@@ -43,6 +43,16 @@ export default function TenantSettingsPage() {
     <SectionHeading kicker="WORKSPACE" title="Tenant" description="Identidade do workspace exibida no dashboard e nos relatórios." />
     <form className="panel settings-panel" onSubmit={submit}>
       <label>Nome do tenant<input value={tenant.name} onChange={(event) => update({ name: event.target.value })} required /></label>
+      <label>Razão social / nome legal <span className="optional">opcional</span><input value={tenant.legalName ?? ""} onChange={(event) => update({ legalName: event.target.value })} placeholder="Ex.: DurtOne Tecnologia Ltda." /></label>
+      <label>Tipo de documento <span className="optional">opcional</span>
+        <select value={tenant.documentType ?? ""} onChange={(event) => update({ documentType: event.target.value || null })}>
+          <option value="">Não informado</option>
+          <option value="cnpj">CNPJ</option>
+          <option value="cpf">CPF</option>
+        </select>
+        <small className="muted">O número do documento é sensível (LGPD) e nunca é armazenado na tela — apenas o tipo.</small>
+      </label>
+      <label>País<input maxLength={2} value={tenant.country ?? "BR"} onChange={(event) => update({ country: event.target.value.toUpperCase().slice(0, 2) })} placeholder="BR" /></label>
       <label>Slug <span className="optional">imutável</span><input value={tenant.slug} disabled /></label>
       <label>Criado em <span className="optional">somente leitura</span><input value={new Date(tenant.createdAt).toLocaleDateString("pt-BR")} disabled /></label>
 

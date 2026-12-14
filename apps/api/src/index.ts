@@ -3,15 +3,17 @@ import { createHash, randomBytes } from 'node:crypto';
 import { decryptSecret, encryptSecret } from '@durtone/crypto';
 import { buildIdentityProviderConfig, revokeIdentity, testConnection as testIdentityProviderConnection } from '@durtone/identity-providers';
 import { testCloudAccountConnection } from '@durtone/cloud-providers';
-import { getDiscoveryStats, ingestLogs, listEndpoints, listRequestLogs, replaceOpenApi } from './discovery';
+import { getDiscoveryStats, ingestLogs, listEndpoints, listRequestLogs, replaceOpenApi, replaceOpenApiForTenant } from './discovery';
 import { configSchema, DEFAULT_WAF_CONFIG } from './config';
+import { getDefaultProxyConfig, handleAnonymize, ingestLeak, listLeaks, testProxyConnection } from './durtmask';
+import { anonymizeWithPresidio, isPresidioConfigured } from './presidio';
+import { darkWebStatus, isDarkWebFeedConfigured, pollDarkWebFeed } from './darkweb';
 import { decodeHoneytokenTenantId, listHoneytokenCallbacks, recordHoneytokenCallback } from './honeytokens';
 import { sendWebhookAlert } from './alerts';
 import { checkoutRequestSchema, parseBillingWebhookEvent, PLAN_LABELS, planProductId, statusForBillingEvent } from './billing';
 import { createSubscriptionCheckout } from '@durtone/payments';
 import { getCspmSummary } from './cspm';
-import { checkCertificate, deleteCertificate, FlyRateLimitError, requestCertificate, type FlyCertificateStatus } from './flyCerts';
-import { deleteCloudAccount, deleteDomain, deleteIdentityProvider, deleteInvitation, deleteTenantMembership, ensureUserProfile, findInvitationByToken, generateUniqueTenantSlug, getCloudAccountCredential, getDomain, getIdentityForRevoke, getIdentityProviderCredential, getPersistedConfig, getPersistedCspmSummary, getPersistedDiscoveryStats, getPersistedIdentityHygiene, getTenant, getTenantSubscription, insertCloudAccount, insertDomain, insertIdentityProvider, insertInvitation, insertMembership, insertTenant, listActiveRoutes, listBlockedIps, listCloudAccounts, listCorrelations, listDomains, listIdentityProviders, listInvitations, listPendingDomains, listPersistedEndpoints, listPersistedIdentities, listPersistedLogs, listTenantMembers, listUserMemberships, listWorkerHeartbeats, markInvitationAccepted, persistConfig, persistEndpoints, persistLogs, persistScan, recordAuditLog, recordBlockedIp, recordHoneytokenEvent, recordObservedEndpoint, updateCloudAccount, updateCloudAccountHealth, updateConfigRulesStatus, updateDomainStatus, updateIdentityProvider, updateIdentityProviderHealth, updateIdentityStatus, updateTenantMembershipRole, updateTenantName, updateTenantSettings, upsertSubscription, upsertWorkerHeartbeat, type PersistedScan } from './storage';
+import { deleteCloudAccount, deleteDomain, deleteIdentityProvider, deleteInvitation, deleteTenantMembership, ensureUserProfile, findInvitationByToken, generateUniqueTenantSlug, getCloudAccountCredential, getDomain, getIdentityForRevoke, getIdentityProviderCredential, getPersistedConfig, getPersistedCspmSummary, getPersistedDiscoveryStats, getPersistedIdentityHygiene, getTenant, getTenantSubscription, insertCloudAccount, insertDomain, insertIdentityProvider, insertInvitation, insertMembership, insertTenant, listActiveRoutes, listBlockedIps, listCloudAccounts, listCorrelations, listDomains, listHoneypotHits, listIdentityProviders, listInvitations, listPersistedEndpoints, listPersistedIdentities, listPersistedLogs, listTenantMembers, listUserMemberships, listWorkerHeartbeats, markInvitationAccepted, persistConfig, persistEndpoints, persistLogs, persistScan, recordAuditLog, recordBlockedIp, recordHoneytokenEvent, recordObservedEndpoint, updateCloudAccount, updateCloudAccountHealth, updateConfigRulesStatus, updateIdentityProvider, updateIdentityProviderHealth, updateIdentityStatus, updateTenantCompanyData, updateTenantMembershipRole, updateTenantName, updateTenantSettings, upsertSubscription, upsertWorkerHeartbeat, type PersistedScan } from './storage';
 import { correlateGuardianChange, correlateWafAttack, type CspmChange, type WafAttack } from './correlation';
 import { onEvent, publishEvent } from './eventBus';
 import { buildExecutiveReport } from './report';
@@ -37,7 +39,15 @@ const CURRENT_TERMS_VERSION = 'draft-1';
 onEvent('waf.attack', async (event) => {
   if (!event.tenantId) return;
   const identities = (await listPersistedIdentities(event.tenantId)) ?? listSecurityIdentities(event.tenantId);
-  const result = correlateWafAttack(event.payload as WafAttack, identities);
+  const attack = event.payload as WafAttack;
+  // Blocked-IP context: an IP that already fell into a honeypot is itself signal, even with no
+  // identity match - the correlation UI can then show "IP já bloqueado (honeypot)" instead of a
+  // bare "observe" that looks like nothing happened.
+  const blocked = await listBlockedIps(event.tenantId);
+  const blockedIpContext = blocked.find((entry) => entry.ip === attack.remoteIp)
+    ? { isBlocked: true, reason: blocked.find((entry) => entry.ip === attack.remoteIp)?.reason ?? 'honeypot' }
+    : { isBlocked: false, reason: null };
+  const result = correlateWafAttack(attack, identities, blockedIpContext);
   await recordAuditLog({
     tenantId: event.tenantId,
     actorType: 'system',
@@ -61,31 +71,54 @@ onEvent('cspm.drift', async (event) => {
   });
 });
 
-async function applyCertificateStatus(domainId: string, cert: FlyCertificateStatus) {
-  const status = cert.ready ? 'active' : cert.awaitingDns ? 'pending_dns' : 'pending_certificate';
-  await updateDomainStatus(domainId, status, JSON.stringify(cert.raw));
-}
+// ─── DurtMask — Dark Web polling worker ───────────────────────────────────
+// Polls the dark web feed periodically (like DurtGuardian/DurtScope workers)
+// and records heartbeat status so the dashboard can show DurtMask as "active".
+const DURTMASK_POLL_MS = Number(process.env.DARKWEB_POLL_MS ?? 15 * 60 * 1000);
+let durtmaskPollInFlight = false;
 
-let pollingDomains = false;
-async function pollPendingDomains() {
-  if (pollingDomains) return;
-  pollingDomains = true;
+async function pollDurtMaskFeed() {
+  if (durtmaskPollInFlight) return;
+  if (!isDarkWebFeedConfigured()) {
+    // Sem feed configurado — worker dorme, sem erro.
+    await upsertWorkerHeartbeat('durtmask', {
+      status: 'healthy',
+      detail: { mode: 'demo', feedConfigured: false, message: 'DARKWEB_FEED_URL não configurado — usando dados de demonstração' },
+    }).catch(() => {});
+    return;
+  }
+  durtmaskPollInFlight = true;
   try {
-    const pending = await listPendingDomains();
-    for (const domain of pending ?? []) {
-      try {
-        const cert = await checkCertificate(domain.hostname);
-        await applyCertificateStatus(domain.id, cert);
-      } catch (error) {
-        if (error instanceof FlyRateLimitError) break;
-        await updateDomainStatus(domain.id, domain.status, undefined, error instanceof Error ? error.message : 'certificate check failed');
-      }
-    }
+    const result = await pollDarkWebFeed();
+    console.log(JSON.stringify({
+      status: 'poll-complete',
+      service: 'durtmask',
+      ingested: result.ingested,
+      skipped: result.skipped,
+      entries: darkWebStatus().entries,
+    }));
+    await upsertWorkerHeartbeat('durtmask', {
+      status: 'healthy',
+      detail: { feedConfigured: true, ingested: result.ingested, skipped: result.skipped, entries: darkWebStatus().entries },
+    }).catch(() => {});
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    console.error(JSON.stringify({ status: 'poll-failed', service: 'durtmask', error: message }));
+    await upsertWorkerHeartbeat('durtmask', {
+      status: 'unhealthy',
+      detail: { feedConfigured: true },
+      lastError: message,
+    }).catch(() => {});
   } finally {
-    pollingDomains = false;
+    durtmaskPollInFlight = false;
   }
 }
-setInterval(() => void pollPendingDomains(), 60_000);
+
+console.log(`DurtMask worker started - dark web monitoring, checking every ${DURTMASK_POLL_MS}ms`);
+void pollDurtMaskFeed();
+setInterval(() => {
+  void pollDurtMaskFeed();
+}, DURTMASK_POLL_MS);
 
 const app = new Elysia()
   .onRequest(({ request, set }) => {
@@ -130,7 +163,7 @@ const app = new Elysia()
         // The edge fleet serves many tenants in one process - each entry carries its own tenantId
         // instead of it being derived from a single-tenant bearer token.
         const entries = Array.isArray(body) ? body : (body as { logs?: unknown[] }).logs ?? [];
-        const fleetEntries = entries as Array<{ tenantId?: string; method: string; path: string; status: number; blocked?: boolean; reason?: string; remoteIp?: string; remote_ip?: string }>;
+        const fleetEntries = entries as Array<{ tenantId?: string; method: string; path: string; status: number; blocked?: boolean; reason?: string; remoteIp?: string; remote_ip?: string; response_shape?: Record<string, string>; response_content_type?: string; security_headers?: { present: string[]; missing: string[] } }>;
         let accepted = 0;
         for (const entry of fleetEntries) {
           if (typeof entry.tenantId !== 'string' || !entry.tenantId) continue;
@@ -138,7 +171,7 @@ const app = new Elysia()
           const blocked = entry.blocked ?? entry.status === 403;
           const reason = entry.reason ?? (entry.status === 403 ? 'waf' : '');
           await persistLogs(entry.tenantId, [{ method: entry.method, path: entry.path, status: entry.status, blocked, reason, remoteIp }]);
-          await recordObservedEndpoint(entry.tenantId, entry.method.toUpperCase(), entry.path, entry.status);
+          await recordObservedEndpoint(entry.tenantId, entry.method.toUpperCase(), entry.path, entry.status, entry.response_shape, entry.response_content_type, entry.security_headers);
           if (blocked && remoteIp) void publishEvent({ type: 'waf.attack', tenantId: entry.tenantId, payload: { remoteIp, blocked: true, path: entry.path, reason } });
           accepted += 1;
         }
@@ -246,14 +279,37 @@ const app = new Elysia()
     }
     return { blockedIps: await listBlockedIps(tenant.tenantId) };
   })
-  .post('/api/v1/openapi', ({ body, set }) => {
+  .post('/api/v1/openapi', async ({ body, request, set }) => {
     try {
-      const routes = replaceOpenApi(body);
+      const tenant = await requireTenant(request);
+      if (!tenant.ok) {
+        set.status = tenant.status;
+        return { error: tenant.error };
+      }
+      // Per-tenant OpenAPI: the discovered-endpoint classification (documented vs shadow) in
+      // DurtShield's surface depends on THIS tenant's own OpenAPI contract, not a global one.
+      const routes = replaceOpenApiForTenant(tenant.tenantId, body);
       return { routes };
     } catch {
       set.status = 400;
       return { error: 'invalid OpenAPI document' };
     }
+  })
+  .get('/api/v1/honeypot/activity', async ({ request, set }) => {
+    const tenant = await requireTenant(request);
+    if (!tenant.ok) {
+      set.status = tenant.status;
+      return { error: tenant.error };
+    }
+    const config = await getPersistedConfig(tenant.tenantId);
+    const hits = await listHoneypotHits(tenant.tenantId);
+    const blockedIps = await listBlockedIps(tenant.tenantId);
+    return {
+      activity: hits,
+      blockedIps,
+      honeypotMode: config?.honeypotMode ?? 'dynamic',
+      ipBlockTtlSeconds: config?.ipBlockTtlSeconds ?? 86400,
+    };
   })
   .get('/api/v1/endpoints', async ({ request, set }) => {
     const tenant = await requireTenant(request);
@@ -309,12 +365,9 @@ const app = new Elysia()
       set.status = 503;
       return { error: 'domain storage is unavailable' };
     }
-    try {
-      const cert = await requestCertificate(hostname);
-      await applyCertificateStatus(domain.id, cert);
-    } catch (error) {
-      await updateDomainStatus(domain.id, 'pending_dns', undefined, error instanceof Error ? error.message : 'certificate request failed');
-    }
+    // Certificados TLS não são mais emitidos pela API do Fly (deploy migrado para OCI/Docker).
+    // O domínio nasce no status default do banco (pending_dns) e o provisionamento de certificado
+    // fica a cargo da camada de borda onde o DurtWall estiver publicado.
     return (await getDomain(tenant.tenantId, domain.id)) ?? domain;
   })
   .get('/api/v1/domains', async ({ request, set }) => {
@@ -336,33 +389,8 @@ const app = new Elysia()
       set.status = 404;
       return { error: 'domain not found' };
     }
-    try {
-      await deleteCertificate(domain.hostname);
-    } catch {
-      // best-effort: still remove the domain locally even if Fly cleanup fails
-    }
     const deleted = await deleteDomain(tenant.tenantId, params.id);
     return { deleted };
-  })
-  .post('/api/v1/domains/:id/recheck', async ({ params, request, set }) => {
-    const tenant = await requireTenant(request);
-    if (!tenant.ok) {
-      set.status = tenant.status;
-      return { error: tenant.error };
-    }
-    const domain = await getDomain(tenant.tenantId, params.id);
-    if (!domain) {
-      set.status = 404;
-      return { error: 'domain not found' };
-    }
-    try {
-      const cert = await checkCertificate(domain.hostname);
-      await applyCertificateStatus(domain.id, cert);
-    } catch (error) {
-      set.status = 502;
-      return { error: error instanceof Error ? error.message : 'certificate check failed' };
-    }
-    return (await getDomain(tenant.tenantId, domain.id)) ?? domain;
   })
   .post('/api/v1/cspm/scans', async ({ body, request, set }) => {
     const tenant = await requireTenant(request);
@@ -720,7 +748,9 @@ const app = new Elysia()
       set.status = 404;
       return { error: 'tenant not found' };
     }
-    return record;
+    // documentNumber (CNPJ/CPF) is sensitive (LGPD) - never returned to the caller.
+    const { documentNumber: _, ...safe } = record;
+    return safe;
   })
   .put('/api/v1/tenant', async ({ body, request, set }) => {
     const tenant = await requireTenant(request);
@@ -750,7 +780,43 @@ const app = new Elysia()
       const updated = await updateTenantSettings(tenant.tenantId, { ...record.settings, refreshIntervals: sanitized });
       if (updated) record = updated;
     }
-    return record;
+    // Company data (non-sensitive): legalName, country, documentType - documentNumber is
+    // sensitive (CNPJ/CPF) and is NEVER returned or accepted by this endpoint.
+    const legalName = (body as { legalName?: unknown }).legalName;
+    const country = (body as { country?: unknown }).country;
+    const documentType = (body as { documentType?: unknown }).documentType;
+    if (legalName !== undefined || country !== undefined || documentType !== undefined) {
+      const updated = await updateTenantCompanyData(tenant.tenantId, {
+        legalName: typeof legalName === 'string' ? legalName.trim() : undefined,
+        country: typeof country === 'string' && country.length === 2 ? country.toUpperCase() : undefined,
+        documentType: typeof documentType === 'string' && ['cnpj', 'cpf'].includes(documentType.toLowerCase()) ? documentType.toLowerCase() : undefined,
+      });
+      if (updated) record = updated;
+    }
+    // Strip sensitive fields before returning to the caller
+    const { documentNumber: _, ...safe } = record;
+    return safe;
+  })
+  .put('/api/v1/tenant/notifications', async ({ body, request, set }) => {
+    const tenant = await requireTenant(request);
+    if (!tenant.ok) {
+      set.status = tenant.status;
+      return { error: tenant.error };
+    }
+    const record = await getTenant(tenant.tenantId);
+    if (!record) {
+      set.status = 404;
+      return { error: 'tenant not found' };
+    }
+    // surfaceBadgeEnabled: whether the dashboard nav shows the Shadow-API counter badge -
+    // off by default, tenant can enable it from the DurtShield surface page.
+    const surfaceBadgeEnabled = (body as { surfaceBadgeEnabled?: unknown }).surfaceBadgeEnabled === true;
+    const updated = await updateTenantSettings(tenant.tenantId, { ...record.settings, surfaceBadgeEnabled });
+    if (!updated) {
+      set.status = 503;
+      return { error: 'tenant storage is unavailable' };
+    }
+    return updated;
   })
   .get('/api/v1/tenant/users', async ({ request, set }) => {
     const tenant = await requireTenant(request);
@@ -1103,6 +1169,7 @@ const app = new Elysia()
       durtwall: heartbeatFor('durtwall'),
       durtguardian: { ...heartbeatFor('durtguardian'), accounts: cloudAccounts ?? [] },
       durtscope: { ...heartbeatFor('durtscope'), providers: identityProviders ?? [] },
+      durtmask: { ...heartbeatFor('durtmask'), feed: darkWebStatus() },
     };
   })
   .post('/api/v1/honeytokens/callback', async ({ body, set }) => {
@@ -1130,6 +1197,162 @@ const app = new Elysia()
     }
   })
   .get('/api/v1/honeytokens/callbacks', () => ({ events: listHoneytokenCallbacks() }))
+
+  // ─── DurtMask — Privacidade Corporativa ─────────────────────────────────
+  .post('/api/v1/durtmask/anonymize', async ({ body, request, set }) => {
+    const tenant = await requireTenant(request);
+    if (!tenant.ok) {
+      set.status = tenant.status;
+      return { error: tenant.error };
+    }
+    try {
+      const input = body as Parameters<typeof handleAnonymize>[0];
+      // Presidio sidecar quando configurado (PRESIDIO_URL); fallback engine própria.
+      if (isPresidioConfigured()) {
+        return await anonymizeWithPresidio(input);
+      }
+      return handleAnonymize(input);
+    } catch (error) {
+      set.status = 400;
+      return { error: error instanceof Error ? error.message : 'invalid anonymization request' };
+    }
+  })
+  .get('/api/v1/durtmask/proxy', async ({ request, set }) => {
+    const tenant = await requireTenant(request);
+    if (!tenant.ok) {
+      set.status = tenant.status;
+      return { error: tenant.error };
+    }
+    const config = await getPersistedConfig(tenant.tenantId);
+    const defaults = getDefaultProxyConfig();
+    const proxyConfig = ((config?.settings as Record<string, unknown>)?.durtmask as Record<string, unknown>)?.proxy as Record<string, unknown> ?? {};
+    // Merge defaults with persisted config — persisted values take precedence.
+    // Password is masked in the response for security.
+    const merged = { ...defaults, ...proxyConfig };
+    return {
+      ...merged,
+      providerPassword: merged.providerPassword ? '••••••••' : '',
+    };
+  })
+  .put('/api/v1/durtmask/proxy', async ({ body, request, set }) => {
+    const tenant = await requireTenant(request);
+    if (!tenant.ok) {
+      set.status = tenant.status;
+      return { error: tenant.error };
+    }
+    try {
+      const input = body as { enabled?: boolean; currentRegion?: string; provider?: string; providerHost?: string; providerPort?: number; providerUsername?: string; providerPassword?: string };
+      const config = await getPersistedConfig(tenant.tenantId);
+      const defaults = getDefaultProxyConfig();
+      const existingSettings = (config?.settings as Record<string, unknown>) ?? {};
+      const durtmaskSettings = (existingSettings as { durtmask?: Record<string, unknown> })?.durtmask ?? {};
+      const currentProxy = (durtmaskSettings.proxy as Record<string, unknown>) ?? {};
+      // Don't overwrite password with masked value
+      const inputClean = { ...input };
+      if (inputClean.providerPassword === '••••••••') delete inputClean.providerPassword;
+      const updated = { ...defaults, ...currentProxy, ...inputClean };
+      try {
+        await persistConfig(tenant.tenantId, {
+          upstream: config?.upstream ?? 'direct',
+          mode: (config?.mode as 'block' | 'monitor') ?? 'monitor',
+          settings: { ...existingSettings, durtmask: { ...durtmaskSettings, proxy: updated } },
+        });
+      } catch {
+        // Persistência opcional (pode falhar sem banco)
+      }
+      return updated;
+    } catch (error) {
+      set.status = 500;
+      return { error: error instanceof Error ? error.message : 'internal error' };
+    }
+  })
+  .post('/api/v1/durtmask/proxy/test', async ({ request, set }) => {
+    const tenant = await requireTenant(request);
+    if (!tenant.ok) {
+      set.status = tenant.status;
+      return { error: tenant.error };
+    }
+    try {
+      const config = await getPersistedConfig(tenant.tenantId);
+      const defaults = getDefaultProxyConfig();
+      const savedProxy = ((config?.settings as Record<string, unknown>)?.durtmask as Record<string, unknown>)?.proxy as Record<string, unknown> ?? {};
+      const merged = { ...defaults, ...savedProxy, enabled: true } as Parameters<typeof testProxyConnection>[0];
+      const result = await testProxyConnection(merged);
+      const updated = { ...merged, lastVerifiedEgressIp: result.egressIp, lastVerifiedAt: new Date().toISOString() };
+      const existingSettings = (config?.settings as Record<string, unknown>) ?? {};
+      const durtmaskSettings = (existingSettings.durtmask as Record<string, unknown>) ?? {};
+      try {
+        await persistConfig(tenant.tenantId, {
+          upstream: config?.upstream ?? 'direct',
+          mode: (config?.mode as 'block' | 'monitor') ?? 'monitor',
+          settings: { ...existingSettings, durtmask: { ...durtmaskSettings, proxy: updated } },
+        });
+      } catch {
+        // Persistência opcional
+      }
+      return { success: true, egressIp: result.egressIp, latencyMs: result.latencyMs, provider: result.provider };
+    } catch (error) {
+      set.status = 503;
+      return { success: false, error: error instanceof Error ? error.message : 'proxy test failed' };
+    }
+  })
+  .get('/api/v1/durtmask/leaks', async ({ request, set }) => {
+    const tenant = await requireTenant(request);
+    if (!tenant.ok) {
+      set.status = tenant.status;
+      return { error: tenant.error };
+    }
+    return { leaks: listLeaks(), feed: darkWebStatus() };
+  })
+  .get('/api/v1/durtmask/feed/status', async ({ request, set }) => {
+    const tenant = await requireTenant(request);
+    if (!tenant.ok) {
+      set.status = tenant.status;
+      return { error: tenant.error };
+    }
+    return darkWebStatus();
+  })
+  .post('/api/v1/durtmask/feed/poll', async ({ request, set }) => {
+    const tenant = await requireTenant(request);
+    if (!tenant.ok) {
+      set.status = tenant.status;
+      return { error: tenant.error };
+    }
+    if (!isDarkWebFeedConfigured()) {
+      set.status = 400;
+      return { error: 'DARKWEB_FEED_URL is not configured - add it to the API env' };
+    }
+    const result = await pollDarkWebFeed();
+    return { ...result, feed: darkWebStatus() };
+  })
+  .post('/api/v1/durtmask/leaks/ingest', async ({ body, request, set }) => {
+    const tenant = await requireTenant(request);
+    if (!tenant.ok) {
+      set.status = tenant.status;
+      return { error: tenant.error };
+    }
+    try {
+      const input = body as { source?: string; severity?: string; title?: string; description?: string; dataTypes?: string[]; matchedDomains?: string[]; matchedEmails?: string[] };
+      if (!input.source || !input.severity || !input.title) {
+        set.status = 400;
+        return { error: 'source, severity and title are required' };
+      }
+      const leak = ingestLeak({
+        source: input.source,
+        severity: input.severity as 'critical' | 'high' | 'medium' | 'low',
+        title: input.title,
+        description: input.description ?? '',
+        dataTypes: input.dataTypes ?? [],
+        status: 'new',
+        matchedDomains: input.matchedDomains ?? [],
+        matchedEmails: input.matchedEmails ?? [],
+      });
+      return { leak };
+    } catch (error) {
+      set.status = 400;
+      return { error: error instanceof Error ? error.message : 'invalid leak data' };
+    }
+  })
   .listen(port);
 
 console.log(`DurtOne API listening on http://localhost:${app.server?.port}`);

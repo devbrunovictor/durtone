@@ -32,6 +32,7 @@ type DocumentedPaths = Map<string, string[]>;
 
 const endpointStore = new Map<string, DiscoveredEndpoint>();
 const documentedPaths: DocumentedPaths = new Map();
+const documentedPathsByTenant = new Map<string, DocumentedPaths>();
 const requestLogs: RequestLog[] = [];
 
 export function ingestLogs(payload: unknown) {
@@ -84,6 +85,34 @@ export function replaceOpenApi(document: unknown) {
     endpoint.shadow = !endpoint.documented;
   }
   return documentedPaths.size;
+}
+
+/** Tenant-scoped version of replaceOpenApi that stores documented paths per tenant. */
+export function replaceOpenApiForTenant(tenantId: string, document: unknown) {
+  const paths = z.object({ paths: z.record(z.string(), z.record(z.string(), z.unknown())) }).parse(document).paths;
+  const tenantPaths: DocumentedPaths = new Map();
+  for (const [route, operations] of Object.entries(paths)) {
+    for (const method of Object.keys(operations)) {
+      const normalizedMethod = method.toUpperCase();
+      if (normalizedMethod === 'PARAMETERS') continue;
+      const routes = tenantPaths.get(normalizedMethod) ?? [];
+      routes.push(route);
+      tenantPaths.set(normalizedMethod, routes);
+    }
+  }
+  documentedPathsByTenant.set(tenantId, tenantPaths);
+  return tenantPaths.size;
+}
+
+export function isDocumentedForTenant(tenantId: string, method: string, requestPath: string) {
+  const tenantPaths = documentedPathsByTenant.get(tenantId);
+  if (!tenantPaths) return false;
+  return (tenantPaths.get(method) ?? []).some((route) => openApiPathMatches(route, requestPath));
+}
+
+/** Whether this tenant has ever uploaded an OpenAPI contract (in-memory, per process). */
+export function hasOpenApiForTenant(tenantId: string) {
+  return documentedPathsByTenant.has(tenantId);
 }
 
 export function listEndpoints() {

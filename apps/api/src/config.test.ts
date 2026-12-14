@@ -1,21 +1,31 @@
 import { expect, test } from 'bun:test';
 import { configSchema, DEFAULT_WAF_CONFIG } from './config';
 
+// upstream não pode apontar para hosts locais (localhost/127.0.0.1/::1/0.0.0.0): o config.ts
+// bloqueia a família inteira de loopback para prevenir self-proxy loop do DurtWall → API.
+const VALID_UPSTREAM = 'http://app.cliente.com.br:3001';
+
 test('configSchema validates and normalizes a WAF config payload', () => {
   const parsed = configSchema.parse({
-    upstream: 'http://localhost:3001',
+    upstream: VALID_UPSTREAM,
     mode: 'block',
     alertWebhookUrl: 'https://hooks.example.com/alerts',
   });
 
-  expect(parsed.upstream).toBe('http://localhost:3001');
+  expect(parsed.upstream).toBe(VALID_UPSTREAM);
   expect(parsed.mode).toBe('block');
   expect(parsed.alertWebhookUrl).toBe('https://hooks.example.com/alerts');
 });
 
 test('configSchema rejects an invalid payload', () => {
   expect(() => configSchema.parse({ upstream: 'not-a-url', mode: 'block' })).toThrow();
-  expect(() => configSchema.parse({ upstream: 'http://localhost:3001', mode: 'bogus' })).toThrow();
+  expect(() => configSchema.parse({ upstream: VALID_UPSTREAM, mode: 'bogus' })).toThrow();
+});
+
+test('configSchema rejects loopback upstreams (self-proxy loop)', () => {
+  // localhost:3001 apontaria o DurtWall do cliente de volta para a própria API do DurtOne
+  expect(() => configSchema.parse({ upstream: 'http://localhost:3001', mode: 'block' })).toThrow();
+  expect(() => configSchema.parse({ upstream: 'http://127.0.0.1:3000', mode: 'block' })).toThrow();
 });
 
 test('DEFAULT_WAF_CONFIG is a fresh unconfigured state, not shared mutable state', () => {
@@ -33,7 +43,7 @@ test('DEFAULT_WAF_CONFIG is a fresh unconfigured state, not shared mutable state
 
 test('configSchema accepts a probe whitelist', () => {
   const parsed = configSchema.parse({
-    upstream: 'http://localhost:3001',
+    upstream: VALID_UPSTREAM,
     mode: 'block',
     probeWhitelist: '/admin/health\n/admin/status*',
   });
@@ -42,7 +52,7 @@ test('configSchema accepts a probe whitelist', () => {
 
 test('configSchema accepts a static honeypot template and a custom IP-block TTL', () => {
   const parsed = configSchema.parse({
-    upstream: 'http://localhost:3001',
+    upstream: VALID_UPSTREAM,
     mode: 'block',
     honeypotMode: 'static',
     honeypotStaticTemplate: { status: 200, body: '{"ok":true}' },
@@ -60,7 +70,7 @@ test('configSchema allows an empty upstream so custom rules can be saved on thei
 
 test('configSchema accepts custom SecLang rules text', () => {
   const parsed = configSchema.parse({
-    upstream: 'http://localhost:3001',
+    upstream: VALID_UPSTREAM,
     mode: 'block',
     customRules: 'SecRule REQUEST_URI "@streq /blocked" "id:900001,phase:1,deny,status:451"',
   });

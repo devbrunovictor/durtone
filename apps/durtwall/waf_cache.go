@@ -31,21 +31,22 @@ func hashRules(customRules string) string {
 // use. A compile failure is never cached (the tenant might fix the text and the next poll should
 // try again) - the caller is expected to fall back to the shared base engine and report the
 // error back to the control plane.
+//
+// O lock é mantido durante a compilação para evitar que duas requests concorrentes
+// compilem o mesmo engine duplicadamente (race condition).
 func (cache *wafCache) get(config Config, customRules string) (*wafEngine, error) {
 	key := hashRules(customRules)
 	cache.mu.Lock()
+	defer cache.mu.Unlock()
+
 	if engine, ok := cache.engines[key]; ok {
-		cache.mu.Unlock()
 		return engine, nil
 	}
-	cache.mu.Unlock()
 
 	engine, err := newTenantWAF(config, customRules)
 	if err != nil {
 		return nil, err
 	}
-	cache.mu.Lock()
 	cache.engines[key] = engine
-	cache.mu.Unlock()
 	return engine, nil
 }
