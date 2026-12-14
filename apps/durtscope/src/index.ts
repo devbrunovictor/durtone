@@ -65,8 +65,40 @@ export async function runCycle() {
 
 if (import.meta.main) {
   console.log(`DurtScope worker started - centralized ITDR, checking every ${DEFAULT_INTERVAL_MS}ms`);
-  void runCycle();
-  setInterval(() => {
-    void runCycle();
-  }, DEFAULT_INTERVAL_MS);
+
+  // Backoff: sem isso, uma queda do Postgres (container reiniciando, rede instável) derruba o
+  // processo no primeiro ciclo - a exceção escapa do runCycle e mata o worker. Com backoff o
+  // worker fica degradado (5s, 10s, 20s... até o teto de um ciclo normal) em vez de morrer.
+  const CYCLE_FAIL_BASE_MS = 5_000;
+  const delay = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+
+  async function runCycleWithBackoff() {
+    let attempt = 0;
+    for (;;) {
+      try {
+        await runCycle();
+        return;
+      } catch (error) {
+        attempt += 1;
+        const retryInMs = Math.min(CYCLE_FAIL_BASE_MS * 2 ** (attempt - 1), DEFAULT_INTERVAL_MS);
+        console.error(JSON.stringify({
+          status: 'cycle-failed',
+          attempt,
+          retryInMs,
+          error: error instanceof Error ? error.message : String(error),
+        }));
+        await delay(retryInMs);
+      }
+    }
+  }
+
+  // Loop auto-agendado (em vez de setInterval): garante que o próximo ciclo só começa depois do
+  // anterior (com retries) terminar + o intervalo restante, sem ciclos sobrepostos.
+  void (async () => {
+    for (;;) {
+      const started = Date.now();
+      await runCycleWithBackoff();
+      await delay(Math.max(0, DEFAULT_INTERVAL_MS - (Date.now() - started)));
+    }
+  })();
 }

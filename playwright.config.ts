@@ -31,6 +31,14 @@ export default defineConfig({
       name: 'chromium',
       use: { ...devices['Desktop Chrome'] },
       dependencies: ['setup'],
+      testIgnore: /api\//,
+    },
+    {
+      // Testes de API via request fixture (sem browser): control plane em :3000, auth local do .env.test.
+      name: 'api',
+      testMatch: /api\/.*\.spec\.ts$/,
+      use: { baseURL: `http://localhost:${API_PORT}` },
+      dependencies: ['setup'],
     },
   ],
   webServer: [

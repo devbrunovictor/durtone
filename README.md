@@ -16,6 +16,8 @@ bun run db:up   # sobe Postgres (55432) e Redis (56379) locais via Docker Compos
 bun run dev     # sobe API (3000) e dashboard (3001) juntos
 ```
 
+**Gerenciador de pacotes: Bun, exclusivamente.** O lockfile é `bun.lock` e o campo `workspaces` do `package.json` é a sintaxe de workspaces do Bun — `pnpm`/`npm`/`yarn` não são suportados (o pnpm instalado na máquina vai avisar isso toda vez que for chamado neste diretório; use `bun`).
+
 Use `bun run dev:all` para incluir também `durtguardian` e `durtscope`.
 
 Se preferir rodar cada app isoladamente:
